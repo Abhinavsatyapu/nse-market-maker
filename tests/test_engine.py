@@ -55,3 +55,27 @@ def test_spread_covers_charges():
     for b in e.books.values():
         if b.delta:
             assert b.delta >= 2 * b.last * e.cfg.fee_bps_per_side / 1e4 - 1e-9
+
+
+def test_daily_loss_limit_kills_and_flattens():
+    e = Engine(Config(max_daily_loss=100.0))
+    e.add("X.NS", 500.0, 10.0)
+    b = e.books["X.NS"]
+    b.inv, b.cash, b.last = 100, -50_000.0, 500.0   # long 100 @ 500
+    b.last = 498.0                                   # −₹200 MTM
+    e.heartbeat(11 * 3600, 0.0)
+    assert e.killed and not e.enabled and b.inv == 0
+    e.heartbeat(11 * 3600 + 1, 1.0)
+    assert b.bid is None and b.ask is None
+
+
+def test_stock_override_changes_clip_and_cap():
+    e = Engine(Config())
+    e.add("Y.NS", 100.0, 2.0)
+    assert e.books["Y.NS"].clip == 500
+    e.set_overrides("Y.NS", {"clip_notional": "20000", "max_clips": "2"})
+    b = e.books["Y.NS"]
+    assert b.clip == 200 and e.cfg_for(b).max_clips == 2 and e.cfg.max_clips == 6
+    b.inv = 2 * b.clip
+    e.on_tick("Y.NS", 100.0, 11 * 3600)
+    assert b.bid is None and b.ask is not None, "at override cap → only sell side"

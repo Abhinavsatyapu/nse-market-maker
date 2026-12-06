@@ -36,6 +36,9 @@ decisions = Table("mm_decisions", md,  # sampled feature snapshots for ML
 days = Table("mm_days", md,
              Column("day", String(10), primary_key=True), Column("summary", Text))
 
+settings = Table("mm_settings", md,
+                 Column("key", String(64), primary_key=True), Column("value", Text))
+
 events = Table("mm_events", md,
                Column("id", Integer, primary_key=True, autoincrement=True),
                Column("day", String(10), index=True), Column("clock", Integer),
@@ -81,6 +84,29 @@ class Store:
                         c.execute(insert(t), rows)
             except Exception as e:  # never break trading on a DB error
                 log.warning("store write failed: %s", e)
+
+    def get_settings(self) -> dict:
+        try:
+            with self.db.connect() as c:
+                return {r.key: json.loads(r.value) for r in c.execute(select(settings)).fetchall()}
+        except Exception as e:
+            log.warning("settings read failed: %s", e)
+            return {}
+
+    def set_setting(self, key: str, value):
+        try:
+            with self.db.begin() as c:
+                c.execute(settings.delete().where(settings.c.key == key))
+                c.execute(insert(settings), [{"key": key, "value": json.dumps(value)}])
+        except Exception as e:
+            log.warning("settings write failed: %s", e)
+
+    def fills_for(self, day: str):
+        try:
+            with self.db.connect() as c:
+                return [dict(r._mapping) for r in c.execute(select(fills).where(fills.c.day == day).order_by(fills.c.id)).fetchall()]
+        except Exception:
+            return []
 
     def history(self, n: int = 30):
         try:

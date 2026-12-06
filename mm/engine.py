@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Deque, Dict, List, Optional
 
 # ---------------------------------------------------------------- session clock (seconds since IST midnight)
@@ -75,6 +75,9 @@ class Config:
     open_guard_mult: float = 1.75       # widen spreads 09:15–09:20
     max_gap_pct: float = 3.0            # skip a stock until 09:30 if it gaps more than this
     max_gross_notional: float = 1_500_000.0  # desk-level gross inventory limit (₹)
+    max_daily_loss: float = 25_000.0    # desk stop: flatten everything + stop if net P&L < −this
+    max_symbol_loss: float = 7_500.0    # per-stock stop: flatten + pause that stock
+    requote_ticks: int = 2              # hysteresis: only move a resting quote if target moved ≥ this (keeps order-to-trade low)
 
     def to_dict(self):
         return dict(self.__dict__)
@@ -128,6 +131,17 @@ class Book:
     widens: int = 0
     max_abs_inv: int = 0
     prev_close: float = 0.0
+    best_bid: float = 0.0
+    best_ask: float = 0.0
+    book_obi: Optional[float] = None
+    depth_b: list = field(default_factory=list)
+    depth_a: list = field(default_factory=list)
+    paused: bool = False
+    overrides: dict = field(default_factory=dict)
+    quote_msgs: int = 0
+    secs: int = 0
+    secs_two: int = 0
+    loss_hit: bool = False
     last_buy: tuple = (0, 0.0)
     last_sell: tuple = (0, 0.0)
     preopen_px: float = 0.0
@@ -157,6 +171,12 @@ class Book:
             "pulls": self.pulls, "widens": self.widens, "max_abs_inv": self.max_abs_inv,
             "decision_us": round(self.last_decision_us, 1),
             "prev_close": self.prev_close, "gap_pct": round(self.gap_pct, 2),
+            "best_bid": self.best_bid, "best_ask": self.best_ask, "paused": self.paused,
+            "overrides": self.overrides, "quote_msgs": self.quote_msgs, "loss_hit": self.loss_hit,
+            "otr": round(self.quote_msgs / self.fills, 1) if self.fills else None,
+            "uptime": round(self.secs_two / self.secs, 3) if self.secs else None,
+            "book_obi": None if self.book_obi is None else round(self.book_obi, 3),
+            "depth": {"bids": self.depth_b[:20], "asks": self.depth_a[:20]},
             "markout": {h: (round(sum(v) / len(v), 2) if v else None) for h, v in self.markouts.items()},
         }
 
@@ -209,17 +229,131 @@ class Engine:
         self.clock = 0
         self._unwind_logged = False
         self.latency: Deque[float] = deque(maxlen=5000)
+        self.enabled = True
+        self.killed = False
+        self.on_kill: Callable[[str], None] = lambda why: None
+        self._cfg_cache: Dict[str, tuple] = {}
         self.desk_hist: Deque[list] = deque(maxlen=2000)
         self.notional = 0.0
 
     # ------------------------------------------------------------ setup
     def add(self, sym: str, price: float, sigma_day: float):
-        b = Book(sym=sym, sigma_day=max(sigma_day, price * 0.004))
-        b.last = price
-        b.prev_close = price
-        b.tick = nse_tick(price)
-        b.clip = max(1, int(self.cfg.clip_notional // price))
+        b = Book(sym=sym, sigma_day=max(sigma_day or 0.0, (price or 0) * 0.004))
         self.books[sym] = b
+        if price:
+            self._init_price(b, price, sigma_day)
+
+    def _init_price(self, b: Book, price: float, sigma_day: float = 0.0):
+        b.last = price
+        b.prev_close = b.prev_close or price
+        b.tick = nse_tick(price)
+        b.clip = max(1, int(self.cfg_for(b).clip_notional // price))
+        if not b.sigma_day:
+            b.sigma_day = sigma_day or price * 0.02   # unknown ATR → assume 2%/day until screener data exists
+
+    def cfg_for(self, b: "Book") -> Config:
+        if not b.overrides:
+            return self.cfg
+        key = repr(sorted(b.overrides.items())) + repr(sorted(self.cfg.to_dict().items()))
+        hit = self._cfg_cache.get(b.sym)
+        if hit and hit[0] == key:
+            return hit[1]
+        c = replace(self.cfg, **{k: type(getattr(self.cfg, k))(v) for k, v in b.overrides.items() if hasattr(self.cfg, k)})
+        self._cfg_cache[b.sym] = (key, c)
+        return c
+
+    def set_overrides(self, sym: str, ov: dict):
+        b = self.books.get(sym)
+        if not b:
+            return
+        b.overrides = {k: v for k, v in ov.items() if hasattr(self.cfg, k) and v not in (None, "")}
+        if b.last and b.inv == 0:
+            b.clip = max(1, int(self.cfg_for(b).clip_notional // b.last))
+
+    def kill(self, why: str):
+        """Desk stop: cancel all quotes, flatten every position, disable quoting."""
+        self.enabled = False
+        self.killed = True
+        for sym in list(self.books):
+            self.flatten_now(sym, "KILL flatten")
+        self.event("LIMIT", "KILL: " + why)
+        self.on_kill(why)
+
+    def flatten_now(self, sym: str, reason: str = "manual"):
+        b = self.books.get(sym)
+        if b and b.inv:
+            self._flatten(b, self.clock, time.time(), why=reason)
+        if b:
+            b.bid = b.ask = None
+
+    def on_book(self, sym: str, bids: list, asks: list, clock: int, t: Optional[float] = None):
+        """Process a full order-book update (20 levels each side: (price, qty, orders))."""
+        b = self.books.get(sym)
+        if b is None or not bids or not asks:
+            return
+        t0 = time.perf_counter()
+        self.clock = clock
+        t = t if t is not None else time.time()
+        bb, bq = bids[0][0], bids[0][1]
+        ba, aq = asks[0][0], asks[0][1]
+        if not b.last:
+            self._init_price(b, (bb + ba) / 2)
+        # paper fills from the book: our level is crossed by the opposite side, or swept away
+        if OPEN <= clock < FLATTEN:
+            if b.bid is not None and (ba <= b.bid or bb < b.bid):
+                self._fill(b, +1, b.clip, b.bid, "QUOTE", clock, t)
+            if b.ask is not None and (bb >= b.ask or ba > b.ask):
+                self._fill(b, -1, b.clip, b.ask, "QUOTE", clock, t)
+        b.best_bid, b.best_ask = bb, ba
+        b.depth_b = [list(x) for x in bids[:20]]
+        b.depth_a = [list(x) for x in asks[:20]]
+        sb = sum(x[1] for x in bids[:5])
+        sa = sum(x[1] for x in asks[:5])
+        b.book_obi = (sb - sa) / (sb + sa) if sb + sa else 0.0
+        micro = (bb * aq + ba * bq) / (bq + aq) if bq + aq else (bb + ba) / 2
+        self._price_update(b, micro, clock)
+        if clock >= FLATTEN and b.inv != 0:
+            self._flatten(b, clock, t)
+        self._quote(b, clock)
+        b.last_decision_us = (time.perf_counter() - t0) * 1e6
+        self.latency.append(b.last_decision_us)
+        self._record(b, clock)
+
+    def _price_update(self, b: Book, px: float, clock: int):
+        prev = b.last
+        if PREOPEN <= clock < OPEN:
+            b.preopen_px = px
+            if b.prev_close:
+                b.gap_pct = (px / b.prev_close - 1) * 100
+        elif clock >= OPEN and b.preopen_px == 0.0 and b.prev_close:
+            b.preopen_px = px
+            b.gap_pct = (px / b.prev_close - 1) * 100
+        b.last = px
+        b.tick = nse_tick(px)
+        if prev and px != prev:
+            b.signs.append(1 if px > prev else -1)
+        self._markouts(b, px, clock)
+
+    def _markouts(self, b: Book, px: float, clock: int):
+        if not b.pending:
+            return
+        keep = []
+        for (c0, side, fpx, done) in b.pending:
+            for h in (5, 30, 60):
+                if h not in done and clock - c0 >= h:
+                    b.markouts[h].append(side * (px - fpx) / b.tick)
+                    done.add(h)
+            if len(done) < 3:
+                keep.append((c0, side, fpx, done))
+        b.pending = keep
+
+    def _record(self, b: Book, clock: int):
+        if not b.hist or clock - b.hist[-1][0] >= 15:
+            b.hist.append([clock, b.last, b.bid, b.ask, round(b.inv / b.clip, 2), round(b.mtm(), 2)])
+        if not self.desk_hist or clock - self.desk_hist[-1][0] >= 15:
+            bs = self.books.values()
+            self.desk_hist.append([clock, round(sum(x.mtm() for x in bs), 2), round(sum(x.edge for x in bs), 2),
+                                   round(sum(abs(x.inv) * x.last for x in bs), 2)])
 
     def reset_day(self):
         for b in self.books.values():
@@ -311,6 +445,20 @@ class Engine:
             if clock >= FLATTEN and b.inv != 0:
                 self._flatten(b, clock, t)
             self._quote(b, clock)
+            if OPEN <= clock < UNWIND and b.last and not b.paused and self.enabled:
+                b.secs += 1
+                if b.bid is not None and b.ask is not None:
+                    b.secs_two += 1
+            lim = self.cfg_for(b).max_symbol_loss
+            if not b.loss_hit and b.mtm() < -lim:
+                b.loss_hit = True
+                b.paused = True
+                self.flatten_now(b.sym, "stock loss limit flatten")
+                self.event("LIMIT", f"{b.sym} hit stock loss limit ₹{lim:,.0f} → flattened and paused for the day")
+        if not self.killed and self.books:
+            net = sum(x.mtm() for x in self.books.values())
+            if net < -self.cfg.max_daily_loss:
+                self.kill(f"desk daily loss limit ₹{self.cfg.max_daily_loss:,.0f} breached (net ₹{net:,.0f})")
 
     def _match(self, b: Book, px: float, clock: int, t: float):
         tt = self.cfg.trade_through
@@ -348,16 +496,20 @@ class Engine:
         else:
             b.ask = None
 
-    def _flatten(self, b: Book, clock: int, t: float):
+    def _flatten(self, b: Book, clock: int, t: float, why: str = "15:20 hard flatten"):
         side = -1 if b.inv > 0 else 1
-        px = b.last + side * self.cfg.flatten_slip_ticks * b.tick
+        if b.best_bid and b.best_ask:
+            px = b.best_ask if side > 0 else b.best_bid          # cross the spread at the touch
+        else:
+            px = b.last + side * self.cfg.flatten_slip_ticks * b.tick
         qty = abs(b.inv)
         self._fill(b, side, qty, px, "FLATTEN", clock, t)
-        self.event("UNWIND", f"{b.sym} 15:20 hard flatten {'bought' if side > 0 else 'sold'} {qty} @ {px:.2f} → inventory 0")
+        self.event("UNWIND", f"{b.sym} {why}: {'bought' if side > 0 else 'sold'} {qty} @ {px:.2f} → inventory 0")
 
     def _radar(self, b: Book):
         s = list(b.signs)[-self.cfg.flow_window:]
-        b.flow_imb = (sum(s) / len(s)) if len(s) >= 5 else 0.0
+        trade_flow = (sum(s) / len(s)) if len(s) >= 5 else 0.0
+        b.flow_imb = trade_flow if b.book_obi is None else 0.6 * b.book_obi + 0.4 * trade_flow
         b.idx_z = self.index.z(self.cfg.vel_window_s)
         zn = min(1.0, abs(b.idx_z) / 3.0)
         b.tox = min(1.0, 0.6 * abs(b.flow_imb) + 0.4 * zn)
@@ -365,7 +517,7 @@ class Engine:
         b.tox_side = 1 if dir_sig > 0 else -1     # +1 = buyers aggressive → my ASK is in danger
 
     def _quote(self, b: Book, clock: int):
-        cfg = self.cfg
+        cfg = self.cfg_for(b)
         prev_state = b.state
         if clock < PREOPEN or clock >= CLOSE:
             b.bid = b.ask = None
@@ -378,6 +530,10 @@ class Engine:
             b.r = b.last
             return
         self._radar(b)
+        if (b.paused or not self.enabled) and b.inv == 0:
+            b.bid = b.ask = None
+            b.state = "PAUSED"
+            return
         tick, s = b.tick, b.last
         b.tau = max(0.0, (CLOSE - clock) / SESSION)
         sig2 = b.sigma_day ** 2
@@ -412,6 +568,9 @@ class Engine:
         # never cross the last trade
         bid = min(bid, rnd_tick(s - tick, tick)) if q <= 0 else bid
         ask = max(ask, rnd_tick(s + tick, tick)) if q >= 0 else ask
+        if b.best_bid and b.best_ask:
+            bid = min(bid, rnd_tick(b.best_ask - tick, tick))
+            ask = max(ask, rnd_tick(b.best_bid + tick, tick))
         # refill distance: don't buy again within a spread of the last buy (ladder, don't chase)
         gap = cfg.refill_spreads * delta
         if b.inv > 0 and clock - b.last_buy[0] < cfg.refill_cooldown_s:
@@ -433,13 +592,23 @@ class Engine:
             else:
                 qb = False
             state = "PULLED"
+        if b.paused or not self.enabled:
+            qb, qa = qb and b.inv < 0, qa and b.inv > 0
+            state = "PAUSING"
         if clock >= UNWIND:
             state = "UNWIND" if b.inv else "FLAT"
             qb = qb and b.inv < 0
             qa = qa and b.inv > 0
         b.r, b.delta = r, delta
-        b.bid = bid if qb else None
-        b.ask = ask if qa else None
+        nb, na = (bid if qb else None), (ask if qa else None)
+        h = cfg.requote_ticks * tick - 1e-9
+        bb_, ba_ = b.best_bid or (s - tick), b.best_ask or (s + tick)
+        if nb is not None and b.bid is not None and abs(nb - b.bid) < h and b.bid < ba_ and state == prev_state:
+            nb = b.bid
+        if na is not None and b.ask is not None and abs(na - b.ask) < h and b.ask > bb_ and state == prev_state:
+            na = b.ask
+        b.quote_msgs += (nb != b.bid) + (na != b.ask)
+        b.bid, b.ask = nb, na
         b.state = state
         if state != prev_state:
             if state == "PULLED":
@@ -479,7 +648,21 @@ class Engine:
             "var95_1m": round(self.var95(), 2),
             "limit_util": round(sum(abs(b.inv) * b.last for b in bs) / self.cfg.max_gross_notional, 4),
             "volume": round(self.notional, 2),
+            "max_drawdown": round(self.max_dd(), 2),
+            "quote_msgs": sum(b.quote_msgs for b in bs),
+            "otr": round(sum(b.quote_msgs for b in bs) / sum(b.fills for b in bs), 1) if sum(b.fills for b in bs) else None,
+            "uptime": round(sum(b.secs_two for b in bs) / max(1, sum(b.secs for b in bs)), 3),
+            "killed": self.killed,
+            "loss_util": round(max(0.0, -net) / self.cfg.max_daily_loss, 4) if self.cfg.max_daily_loss else 0.0,
+            "win_stocks": sum(1 for b in bs if b.mtm() > 0), "loss_stocks": sum(1 for b in bs if b.mtm() < 0),
         }
+
+    def max_dd(self) -> float:
+        peak, dd = 0.0, 0.0
+        for row in self.desk_hist:
+            peak = max(peak, row[1])
+            dd = max(dd, peak - row[1])
+        return dd
 
     @staticmethod
     def _avg(v):

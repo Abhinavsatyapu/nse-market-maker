@@ -24,6 +24,19 @@ opening guard (wider 09:15–09:20), desk gross limit ₹15 L, 1-minute VaR.
 our quote (conservative). Every fill, quote decision (every 5 s) and day summary is
 stored — that's the ML training set (`mm_fills`, `mm_decisions`, `mm_days`).
 
+## Controls (dashboard → Bot controls, PIN-protected)
+* **Pick stocks**: search any NSE symbol, add up to 50, optionally also add the screener's top N each morning.
+* **Start / Stop**: stop = no new risk, inventory worked out; **KILL** = cancel + flatten everything now.
+* **Pause / resume** a single stock from the Quote monitor.
+* **Strategy parameters**: desk defaults and per-stock overrides, applied live.
+* **Dhan**: paste client ID + access token → 20-level live order book + NIFTY futures lead.
+
+## Risk controls
+Desk daily loss limit (auto-kill), per-stock loss limit (flatten + pause), desk gross limit,
+per-stock inventory cap, gap filter, opening guard, 15:15 unwind / 15:20 flatten, requote
+hysteresis (keeps order-to-trade ratio low). KPIs: net/gross, spread capture vs adverse,
+charges, max drawdown, quote uptime, order-to-trade, markouts 5/30/60 s, VaR, latency p50/p99.
+
 ## Run locally
 ```bash
 pip install -r requirements.txt
@@ -42,8 +55,8 @@ pytest -q
 
 ## Latency — where the time goes
 * Engine tick→quote decision: ~5–10 µs p50 (shown live on the dashboard).
-* Feed: Yahoo polling = seconds. For real low latency plug a broker websocket
-  (Dhan / Zerodha Kite / Upstox) into `mm/feeds.py` (same `stream()` interface).
+* Feed: **Dhan 20-level depth WebSocket** (event-driven, NSE EQ + F&O, 50 instruments per
+  connection, free with Dhan's Trading API). Yahoo polling (seconds) is only the fallback.
 * Network: Render Singapore ≈ tens of ms to Mumbai. Serious latency needs a Mumbai
   VM (e.g. AWS ap-south-1) and, for true HFT, NSE co-location via a broker.
 

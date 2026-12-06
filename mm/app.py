@@ -2,14 +2,19 @@
 NSE Market-Maker Desk — FastAPI service.
 
 Daily cycle (IST, Mon–Fri):
-  08:45  volatility screener picks today's universe (top ATR% liquid names)
+  08:45  universe = your selected stocks (or the volatility screener's top N)
   09:00  PRE-OPEN: price discovery, gap check, radar warm-up (no quotes)
   09:15  continuous quoting (opening guard widens spreads to 09:20)
   15:15  unwind: only inventory-reducing quotes
   15:20  hard flatten → 15:30 close, flat overnight, day summary saved
 
-The service never sleeps: it self-pings its public URL and a GitHub Action
-pings /health on a schedule.
+Feeds (auto-selected):
+  dhan   20-level order book WebSocket + NIFTY futures (needs Dhan client id + access token)
+  yahoo  free last-price polling (fallback)
+  sim    synthetic market (FEED=sim)
+
+Controls (stock selection, start/stop, kill switch, Dhan token) are PIN-protected (CONTROL_PIN).
+The service never sleeps: self-ping + GitHub Action ping.
 """
 from __future__ import annotations
 
@@ -25,21 +30,23 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
 from . import clock as ck
+from .dhan import DhanDepthFeed, ScripMaster
 from .engine import CLOSE, OPEN, PREOPEN, Config, Engine
-from .feeds import INDEX_SYM, SimFeed, YahooFeed
+from .feeds import SimFeed, UA, YahooFeed, yahoo_daily
 from .store import Store, days, decisions, events as ev_table, fills as fill_table
-from .universe import fallback_universe, screen
+from .universe import CANDIDATES, atr_pct, fallback_universe, screen
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
 
-FEED = os.getenv("FEED", "yahoo").lower()          # yahoo | sim
-SIM_SPEED = float(os.getenv("SIM_SPEED", "30"))     # simulated seconds per real second
+FEED_MODE = os.getenv("FEED", "auto").lower()       # auto | dhan | yahoo | sim
+SIM_SPEED = float(os.getenv("SIM_SPEED", "30"))
 TOP_N = int(os.getenv("TOP_N", "8"))
-EXECUTION = "PAPER"                                 # live broker adapter not enabled in this build
+EXECUTION = "PAPER"                                 # live broker orders not enabled in this build
+MAX_SYMBOLS = 50                                    # Dhan 20-depth: 50 instruments per connection
 
 
 def env_cfg() -> Config:
@@ -56,19 +63,50 @@ class Desk:
         self.store = Store()
         self.cfg = env_cfg()
         self.engine = self._new_engine()
+        self.scrips = ScripMaster()
+        s = self.store.get_settings()
+        self.settings = {
+            "auto_screen": s.get("auto_screen", True),
+            "symbols": s.get("symbols", []),
+            "running": s.get("running", True),
+            "paused": s.get("paused", []),
+            "dhan_client_id": s.get("dhan_client_id") or os.getenv("DHAN_CLIENT_ID", ""),
+            "dhan_token": s.get("dhan_token") or os.getenv("DHAN_ACCESS_TOKEN", ""),
+            "dhan_token_set_at": s.get("dhan_token_set_at"),
+            "cfg": s.get("cfg", {}),
+            "overrides": s.get("overrides", {}),
+        }
+        self._apply_cfg()
         self.universe: list = []
         self.day = ck.now_ist().strftime("%Y-%m-%d")
         self.phase = "STARTING"
-        self.feed_name = FEED
+        self.feed = None
+        self.feed_name = "—"
         self.feed_note = ""
         self.last_tick_ts = 0.0
         self.ticks = 0
         self.sim_clock = PREOPEN - 60
         self.started = time.time()
         self.holiday = False
+        self.reload = asyncio.Event()
 
+    # ------------------------------------------------------------------ plumbing
     def _new_engine(self):
-        return Engine(self.cfg, on_fill=self._on_fill, on_event=self._on_event)
+        e = Engine(self.cfg, on_fill=self._on_fill, on_event=self._on_event)
+        e.on_kill = self._on_kill
+        return e
+
+    def _on_kill(self, why):
+        self.settings["running"] = False
+        self.save("running")
+
+    def _apply_cfg(self):
+        base = env_cfg()
+        for k, v in self.settings.get("cfg", {}).items():
+            if hasattr(base, k):
+                cur = getattr(base, k)
+                setattr(base, k, (str(v).lower() in ("1", "true", "yes")) if isinstance(cur, bool) else type(cur)(v))
+        self.cfg.__dict__.update(base.__dict__)
 
     def _on_fill(self, f):
         self.store.put(fill_table, {"day": self.day, **f.to_dict()})
@@ -77,38 +115,106 @@ class Desk:
         self.store.put(ev_table, {"day": self.day, "clock": clk, "lvl": lvl, "msg": msg})
 
     def clock(self) -> int:
-        return int(self.sim_clock) if FEED == "sim" else ck.clock_seconds()
+        return int(self.sim_clock) if FEED_MODE == "sim" else ck.clock_seconds()
 
+    def save(self, *keys):
+        for k in keys:
+            self.store.set_setting(k, self.settings[k])
+
+    def dhan_ready(self) -> bool:
+        return bool(self.settings["dhan_client_id"] and self.settings["dhan_token"])
+
+    def apply_flags(self):
+        self.engine.enabled = bool(self.settings["running"])
+        if self.engine.enabled:
+            self.engine.killed = False
+        paused = set(self.settings["paused"])
+        ov = self.settings.get("overrides", {})
+        for sym, b in self.engine.books.items():
+            name = sym.replace(".NS", "")
+            b.paused = name in paused or b.loss_hit
+            self.engine.set_overrides(sym, ov.get(name, {}))
+
+    # ------------------------------------------------------------------ universe
     async def build_universe(self):
-        try:
-            u = await screen(top_n=TOP_N)
-            if not any(x["selected"] for x in u):
-                raise RuntimeError("screener returned nothing")
-        except Exception as e:
-            log.warning("screener failed (%s) — using fallback list", e)
-            u = fallback_universe()
-        self.universe = u
+        manual = [s.upper().replace(".NS", "") for s in self.settings["symbols"]]
+        rows = []
+        if self.settings["auto_screen"] or not manual:
+            try:
+                rows = await screen(top_n=TOP_N, extra=manual)
+                if not any(x["selected"] for x in rows):
+                    raise RuntimeError("screener returned nothing")
+            except Exception as e:
+                log.warning("screener failed (%s)", e)
+                rows = []
+            for x in rows:
+                x["manual"] = x["name"] in manual
+                if x["manual"]:
+                    x["selected"] = True
+        else:
+            rows = await self._score(manual)
+        if not rows:
+            rows = [dict(r, manual=False) for r in fallback_universe()] if not manual else \
+                [{"sym": s + ".NS", "name": s, "close": None, "atr": None, "atr_pct": None, "turnover_cr": None,
+                  "eligible": True, "selected": True, "manual": True} for s in manual]
+        self.universe = rows
         self.engine = self._new_engine()
-        for x in u:
+        for x in rows:
             if x["selected"]:
-                self.engine.add(x["sym"], x["close"], x["atr"])
-        self.engine.event("INFO", f"{self.day}: universe = " + ", ".join(x["name"] for x in u if x["selected"]))
+                self.engine.add(x["sym"], x.get("close") or 0.0, x.get("atr") or 0.0)
+        self.apply_flags()
+        self.engine.event("INFO", f"{self.day}: universe = " + ", ".join(x["name"] for x in rows if x["selected"]))
 
-    def snapshot_decisions(self):
-        clk = self.clock()
-        for b in self.engine.books.values():
-            self.store.put(decisions, {"day": self.day, "ts": time.time(), "clock": clk, "sym": b.sym, "last": b.last,
-                                       "bid": b.bid, "ask": b.ask, "inv_clips": b.inv / b.clip, "tox": b.tox,
-                                       "flow_imb": b.flow_imb, "idx_z": b.idx_z, "skew": b.r - b.last,
-                                       "delta": b.delta, "state": b.state, "net": b.mtm()})
+    async def _score(self, names):
+        async with httpx.AsyncClient(headers=UA) as c:
+            res = await asyncio.gather(*(yahoo_daily(c, n + ".NS") for n in names))
+        rows = []
+        for n, d in zip(names, res):
+            ap = atr = to = close = None
+            if d and d["rows"]:
+                ap, atr, to = atr_pct(d["rows"])
+                close = d["rows"][-1][2]
+            rows.append({"sym": n + ".NS", "name": n, "close": close, "atr": atr and round(atr, 2),
+                         "atr_pct": ap and round(ap, 2), "turnover_cr": to and round(to / 1e7, 1),
+                         "eligible": True, "selected": True, "manual": True})
+        return rows
 
-    def close_day(self):
-        t = self.engine.totals()
-        t["books"] = [b.snapshot() for b in self.engine.books.values()]
-        self.store.put(days, {"day": self.day, "summary": json.dumps(t)})
-        self.engine.event("INFO", f"Day closed. Net ₹{t['net']:,.0f}, open positions {t['open_positions']}")
+    # ------------------------------------------------------------------ feeds
+    async def make_feed(self):
+        syms = list(self.engine.books.keys())
+        if FEED_MODE in ("auto", "dhan") and self.dhan_ready():
+            try:
+                if not self.scrips.eq or time.time() - self.scrips.loaded_at > 12 * 3600:
+                    await self.scrips.load()
+                ids, missing = {}, []
+                for s in syms:
+                    v = self.scrips.eq.get(s.replace(".NS", ""))
+                    if v:
+                        ids[s] = v["id"]
+                    else:
+                        missing.append(s)
+                if missing:
+                    self.engine.event("INFO", "Not in Dhan instrument list: " + ", ".join(missing))
+                fut = self.scrips.nifty_fut["id"] if self.scrips.nifty_fut else None
+                if ids:
+                    return DhanDepthFeed(self.settings["dhan_client_id"], self.settings["dhan_token"], ids, fut)
+            except Exception as e:
+                log.warning("dhan setup failed: %s — falling back to yahoo", e)
+                self.engine.event("INFO", f"Dhan feed unavailable ({type(e).__name__}) → Yahoo fallback")
+        return YahooFeed(syms, poll_s=float(os.getenv("POLL_S", "3")))
 
-    # ------------------------------------------------------------------ live (Yahoo) loop
+    def handle(self, kind, sym, payload, ts, clk):
+        self.ticks += 1
+        self.last_tick_ts = ts
+        if kind == "index":
+            self.engine.on_index(ts, payload)
+        elif kind == "book":
+            bids, asks = payload
+            self.engine.on_book(sym, bids, asks, clk, ts)
+        else:
+            self.engine.on_tick(sym, payload, clk, ts)
+
+    # ------------------------------------------------------------------ live loop
     async def run_live(self):
         while True:
             now = ck.now_ist()
@@ -116,82 +222,131 @@ class Desk:
             self.day = now.strftime("%Y-%m-%d")
             if not ck.is_weekday(now):
                 self.phase = "WEEKEND"
-                await asyncio.sleep(60)
+                await self._idle(60)
                 continue
             if clk < PREOPEN - 15 * 60:
                 self.phase = "OVERNIGHT"
-                await asyncio.sleep(30)
+                await self._idle(30)
                 continue
             if clk >= CLOSE + 60:
                 self.phase = "CLOSED"
-                await asyncio.sleep(60)
+                await self._idle(60)
                 continue
-            # 08:45 → build universe and trade the day
             self.phase = "SCREENING"
             self.holiday = False
+            self.reload.clear()
             await self.build_universe()
-            feed = YahooFeed(list(self.engine.books.keys()), poll_s=float(os.getenv("POLL_S", "3")))
-            self.feed_note = feed.latency_note
-            last_snap = 0.0
-            last_hb = 0.0
-            async for kind, sym, px, ts in feed.stream():
+            self.feed = await self.make_feed()
+            self.feed_name = self.feed.name
+            self.feed_note = self.feed.latency_note
+            last_snap = last_hb = 0.0
+            reloaded = False
+            stream = self.feed.stream()
+            while True:
+                try:
+                    kind, sym, payload, ts = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+                    got = True
+                except asyncio.TimeoutError:
+                    got = False
+                except StopAsyncIteration:
+                    break
                 clk = ck.clock_seconds()
                 self.phase = self._phase(clk)
-                self.ticks += 1
-                self.last_tick_ts = ts
-                if kind == "index":
-                    self.engine.on_index(ts, px)
-                else:
-                    self.engine.on_tick(sym, px, clk, ts)
-                if clk >= OPEN + 300 and feed.last_mkt_time and not ck.same_ist_day(feed.last_mkt_time):
+                if got:
+                    self.handle(kind, sym, payload, ts, clk)
+                now_t = time.time()
+                if now_t - last_hb >= 1.0:
+                    last_hb = now_t
+                    self.engine.heartbeat(clk, now_t)
+                if now_t - last_snap > 5:
+                    last_snap = now_t
+                    self.snapshot_decisions()
+                if self.feed_name == "yahoo" and clk >= OPEN + 300 and self.feed.last_mkt_time \
+                        and not ck.same_ist_day(self.feed.last_mkt_time):
                     self.holiday = True
                     self.phase = "HOLIDAY"
                     self.engine.event("INFO", "No prints for today after the open → exchange holiday. Standing down.")
                     break
-                if time.time() - last_hb >= 1.0:
-                    last_hb = time.time()
-                    self.engine.heartbeat(clk, ts)
-                if time.time() - last_snap > 5:
-                    last_snap = time.time()
-                    self.snapshot_decisions()
+                if self.reload.is_set():
+                    reloaded = True
+                    break
                 if clk >= CLOSE:
                     break
+            if hasattr(self.feed, "stop"):
+                self.feed.stop = True
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
+            if reloaded:
+                self._carry_and_flatten()
+                continue
             if not self.holiday:
                 self.close_day()
-            # wait until the session is over before looping
             while ck.clock_seconds() < CLOSE + 60 and ck.now_ist().strftime("%Y-%m-%d") == self.day:
                 self.phase = "HOLIDAY" if self.holiday else "CLOSED"
                 await asyncio.sleep(30)
 
-    # ------------------------------------------------------------------ simulated loop (demo / test)
+    def _carry_and_flatten(self):
+        for sym, b in self.engine.books.items():
+            if b.inv:
+                self.engine.flatten_now(sym, "universe change flatten")
+        if self.engine.totals()["fills"]:
+            self.close_day(partial=True)
+
+    async def _idle(self, s):
+        try:
+            await asyncio.wait_for(self.reload.wait(), timeout=s)
+        except asyncio.TimeoutError:
+            pass
+        self.reload.clear()
+
+    # ------------------------------------------------------------------ sim loop
     async def run_sim(self):
         while True:
             self.day = ck.now_ist().strftime("%Y-%m-%d") + "-sim"
+            self.reload.clear()
             await self.build_universe()
-            seeds = {b.sym: (b.last, b.sigma_day) for b in self.engine.books.values()}
-            feed = SimFeed(seeds)
-            self.feed_note = f"Simulated ×{SIM_SPEED:g}"
+            seeds = {b.sym: (b.last or 100.0, b.sigma_day or 2.0) for b in self.engine.books.values()}
+            feed = SimFeed(seeds, book=os.getenv("SIM_BOOK", "1") == "1")
+            self.feed_name, self.feed_note = "sim", f"Simulated ×{SIM_SPEED:g}"
             self.sim_clock = PREOPEN - 60
             last_snap = 0
-            while self.sim_clock < CLOSE + 30:
+            while self.sim_clock < CLOSE + 30 and not self.reload.is_set():
                 self.sim_clock += 1
                 clk = int(self.sim_clock)
                 self.phase = self._phase(clk)
                 for kind, sym, px, ts in feed.step(1.0):
-                    self.ticks += 1
-                    self.last_tick_ts = ts
-                    if kind == "index":
-                        self.engine.on_index(clk, px)
-                    else:
-                        self.engine.on_tick(sym, px, clk, clk)
+                    self.handle(kind, sym, px, clk, clk)
                 self.engine.heartbeat(clk, clk)
                 if clk - last_snap >= 15:
                     last_snap = clk
                     self.snapshot_decisions()
                 await asyncio.sleep(1.0 / SIM_SPEED)
+            if self.reload.is_set():
+                self._carry_and_flatten()
+                continue
             self.close_day()
             self.phase = "CLOSED"
-            await asyncio.sleep(20)
+            await self._idle(20)
+
+    # ------------------------------------------------------------------ records
+    def snapshot_decisions(self):
+        clk = self.clock()
+        for b in self.engine.books.values():
+            if not b.last:
+                continue
+            self.store.put(decisions, {"day": self.day, "ts": time.time(), "clock": clk, "sym": b.sym, "last": b.last,
+                                       "bid": b.bid, "ask": b.ask, "inv_clips": b.inv / b.clip, "tox": b.tox,
+                                       "flow_imb": b.flow_imb, "idx_z": b.idx_z, "skew": b.r - b.last,
+                                       "delta": b.delta, "state": b.state, "net": b.mtm()})
+
+    def close_day(self, partial: bool = False):
+        t = self.engine.totals()
+        t["books"] = [{k: v for k, v in b.snapshot().items() if k != "depth"} for b in self.engine.books.values()]
+        key = self.day + ("-part-" + ck.hms(self.clock()).replace(":", "") if partial else "")
+        self.store.put(days, {"day": key, "summary": json.dumps(t)})
+        self.engine.event("INFO", f"{'Segment' if partial else 'Day'} closed. Net ₹{t['net']:,.0f}, open positions {t['open_positions']}")
 
     @staticmethod
     def _phase(clk: int) -> str:
@@ -209,18 +364,35 @@ class Desk:
             return "FLAT"
         return "CLOSED"
 
-    def state(self) -> dict:
+    def state(self, sel: str | None = None) -> dict:
         e = self.engine
         clk = self.clock()
+        books = []
+        for b in e.books.values():
+            snap = b.snapshot()
+            if b.sym != sel:
+                snap.pop("depth", None)
+            books.append(snap)
+        f = self.feed
+        cid = self.settings["dhan_client_id"]
         return {
             "server_time": ck.now_ist().isoformat(), "clock": clk, "clock_hms": ck.hms(clk),
             "phase": self.phase, "day": self.day, "feed": self.feed_name, "feed_note": self.feed_note,
-            "execution": EXECUTION, "ticks": self.ticks, "last_tick_age_s": round(time.time() - self.last_tick_ts, 1) if self.last_tick_ts else None,
+            "feed_status": getattr(f, "status", "ok" if self.ticks else "waiting"),
+            "execution": EXECUTION, "ticks": self.ticks,
+            "last_tick_age_s": round(time.time() - self.last_tick_ts, 1) if self.last_tick_ts and FEED_MODE != "sim" else None,
             "uptime_s": int(time.time() - self.started), "store": self.store.kind,
-            "totals": e.totals(), "books": [b.snapshot() for b in e.books.values()],
+            "totals": e.totals(), "books": books,
             "fills": list(e.fill_log)[:60], "events": list(e.events)[:100],
-            "universe": self.universe, "config": self.cfg.to_dict(),
-            "desk_hist": list(e.desk_hist),
+            "universe": self.universe, "config": self.cfg.to_dict(), "desk_hist": list(e.desk_hist),
+            "controls": {
+                "auto_screen": self.settings["auto_screen"], "symbols": self.settings["symbols"],
+                "running": self.settings["running"], "paused": self.settings["paused"],
+                "dhan_connected": self.dhan_ready(), "dhan_client_id": (cid[:3] + "•••") if cid else "",
+                "dhan_token_set_at": self.settings["dhan_token_set_at"], "pin_required": bool(os.getenv("CONTROL_PIN")),
+                "top_n": TOP_N, "max_symbols": MAX_SYMBOLS,
+                "cfg_overrides": self.settings.get("cfg", {}), "stock_overrides": self.settings.get("overrides", {}),
+            },
         }
 
 
@@ -228,7 +400,6 @@ desk: Desk | None = None
 
 
 async def keep_awake():
-    """Self-ping the public URL so the free Render instance never idles out."""
     url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL")
     if not url:
         return
@@ -245,7 +416,7 @@ async def keep_awake():
 async def lifespan(app: FastAPI):
     global desk
     desk = Desk()
-    tasks = [asyncio.create_task(desk.run_sim() if FEED == "sim" else desk.run_live()),
+    tasks = [asyncio.create_task(desk.run_sim() if FEED_MODE == "sim" else desk.run_live()),
              asyncio.create_task(keep_awake())]
     yield
     for t in tasks:
@@ -273,14 +444,19 @@ async def basic_auth(request: Request, call_next):
     return await call_next(request)
 
 
+def _pin_ok(request: Request) -> bool:
+    pin = os.getenv("CONTROL_PIN")
+    return bool(pin) and secrets.compare_digest(request.headers.get("x-control-pin", ""), pin)
+
+
 @app.get("/health")
 async def health():
     return {"ok": True, "phase": desk.phase if desk else "starting", "ts": time.time()}
 
 
 @app.get("/api/state")
-async def api_state():
-    return JSONResponse(desk.state())
+async def api_state(sel: str | None = None):
+    return JSONResponse(desk.state(sel))
 
 
 @app.get("/api/history")
@@ -292,6 +468,95 @@ async def api_history():
 async def api_book(sym: str):
     b = desk.engine.books.get(sym)
     return {"hist": list(b.hist) if b else []}
+
+
+@app.get("/api/search")
+async def api_search(q: str = ""):
+    if desk.scrips.eq:
+        return desk.scrips.search(q)
+    ql = q.upper().strip()
+    hits = [{"sym": s, "name": s, "id": None} for s in CANDIDATES if ql and ql in s][:20]
+    return hits or ([{"sym": ql, "name": "add as typed (verified at next connect)", "id": None}] if ql else [])
+
+
+@app.post("/api/control")
+async def api_control(request: Request):
+    if not _pin_ok(request):
+        return JSONResponse({"ok": False, "error": "Wrong or missing control PIN"}, status_code=401)
+    body = await request.json()
+    act = body.get("action")
+    s = desk.settings
+    if act == "set_symbols":
+        syms = [x.upper().replace(".NS", "").strip() for x in body.get("symbols", []) if x and x.strip()]
+        s["symbols"] = list(dict.fromkeys(syms))[:MAX_SYMBOLS]
+        s["auto_screen"] = bool(body.get("auto_screen", s["auto_screen"]))
+        desk.save("symbols", "auto_screen")
+        desk.reload.set()
+        msg = (f"Universe updated: {len(s['symbols'])} picked, screener {'ON' if s['auto_screen'] else 'OFF'}. "
+               "Any position in a removed stock is flattened first.")
+    elif act in ("start", "stop"):
+        s["running"] = act == "start"
+        desk.save("running")
+        desk.apply_flags()
+        msg = "Bot STARTED" if s["running"] else "Bot STOPPED: no new risk, open inventory worked out with reducing quotes"
+    elif act in ("pause", "resume"):
+        name = body.get("sym", "").upper().replace(".NS", "")
+        p = set(s["paused"])
+        if act == "pause":
+            p.add(name)
+        else:
+            p.discard(name)
+        s["paused"] = sorted(p)
+        desk.save("paused")
+        desk.apply_flags()
+        msg = f"{name} {'paused' if act == 'pause' else 'resumed'}"
+    elif act == "kill":
+        s["running"] = False
+        desk.save("running")
+        desk.apply_flags()
+        desk.engine.kill("manual KILL SWITCH")
+        msg = "KILL SWITCH: quotes cancelled, all inventory flattened, bot stopped"
+    elif act == "params":
+        sym = (body.get("sym") or "").upper().replace(".NS", "")
+        vals = {k: v for k, v in (body.get("values") or {}).items() if hasattr(desk.cfg, k)}
+        if sym:
+            ov = desk.settings.setdefault("overrides", {})
+            ov[sym] = {k: v for k, v in vals.items() if v not in (None, "")}
+            if not ov[sym]:
+                ov.pop(sym)
+            desk.save("overrides")
+            msg = f"{sym} parameters updated: {ov.get(sym, 'reset to desk defaults')}"
+        else:
+            desk.settings["cfg"].update(vals)
+            desk.save("cfg")
+            desk._apply_cfg()
+            msg = "Desk parameters updated: " + ", ".join(f"{k}={v}" for k, v in vals.items())
+        desk.apply_flags()
+    elif act == "dhan":
+        cid = body.get("client_id", "").strip()
+        tok = body.get("token", "").strip()
+        if not tok:
+            return JSONResponse({"ok": False, "error": "Access token is empty"}, status_code=400)
+        if cid:
+            s["dhan_client_id"] = cid
+        s["dhan_token"] = tok
+        s["dhan_token_set_at"] = ck.now_ist().isoformat()
+        desk.save("dhan_client_id", "dhan_token", "dhan_token_set_at")
+        desk.reload.set()
+        msg = "Dhan credentials saved: switching to the 20-level order-book feed"
+    else:
+        return JSONResponse({"ok": False, "error": "unknown action"}, status_code=400)
+    desk.engine.event("INFO", "CONTROL: " + msg)
+    return {"ok": True, "msg": msg}
+
+
+@app.get("/api/fills.csv")
+async def fills_csv():
+    rows = desk.store.fills_for(desk.day) or list(desk.engine.fill_log)[::-1]
+    cols = ["clock", "sym", "side", "qty", "px", "mid", "edge", "fee", "reason", "inv_after"]
+    out = "time," + ",".join(cols[1:]) + "\n" + "\n".join(
+        ",".join([ck.hms(r["clock"])] + [str(r[c]) for c in cols[1:]]) for r in rows)
+    return PlainTextResponse(out, headers={"Content-Disposition": f"attachment; filename=fills-{desk.day}.csv"})
 
 
 @app.get("/")

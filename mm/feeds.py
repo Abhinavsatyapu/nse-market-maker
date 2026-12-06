@@ -89,7 +89,8 @@ class SimFeed:
     name = "sim"
     latency_note = "Simulated"
 
-    def __init__(self, seeds: Dict[str, Tuple[float, float]], speed: float = 1.0, seed: int | None = None):
+    def __init__(self, seeds: Dict[str, Tuple[float, float]], speed: float = 1.0, seed: int | None = None, book: bool = False):
+        self.book = book
         # seeds: sym -> (price, sigma_day_rupees)
         self.rng = random.Random(seed)
         self.p = {s: v[0] for s, v in seeds.items()}
@@ -124,7 +125,17 @@ class SimFeed:
             tick = 0.01 if self.v[s] < 250 else 0.05 if self.v[s] <= 1000 else 0.10
             px = round(round((self.v[s] + self.rng.choice([-1, 1]) * tick * self.rng.choice([0.5, 1, 1.5])) / tick) * tick, 2)
             if self.rng.random() < 0.85:
-                out.append(("stock", s, px, time.time()))
+                if self.book:
+                    bb = round(round((self.v[s] - tick * self.rng.choice([0.5, 1.0])) / tick) * tick, 2)
+                    ba = round(bb + tick * self.rng.choice([1, 1, 2]), 2)
+                    inf = self.inform.get(s)
+                    tilt = (inf["dir"] if inf else 0) * 0.6
+                    base = max(1, int(50_000 / max(self.v[s], 1)))
+                    bids = [(round(bb - i * tick, 2), int(base * (1 + i) * self.rng.uniform(.5, 2) * (1 + tilt)) + 1, self.rng.randint(1, 30)) for i in range(20)]
+                    asks = [(round(ba + i * tick, 2), int(base * (1 + i) * self.rng.uniform(.5, 2) * (1 - tilt)) + 1, self.rng.randint(1, 30)) for i in range(20)]
+                    out.append(("book", s, (bids, asks), time.time()))
+                else:
+                    out.append(("stock", s, px, time.time()))
         self.idx += idx_move + 26000 * 0.009 / math.sqrt(session) * math.sqrt(dt) * self.rng.gauss(0, 1)
         out.append(("index", INDEX_SYM, round(self.idx, 2), time.time()))
         return out

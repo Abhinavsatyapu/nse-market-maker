@@ -47,11 +47,12 @@ def atr_pct(rows, n: int = 14):
     return atr / close * 100, atr, turnover
 
 
-async def screen(top_n: int = 8, min_turnover_cr: float = 200.0, min_price: float = 20.0) -> List[Dict]:
+async def screen(top_n: int = 8, min_turnover_cr: float = 200.0, min_price: float = 20.0, extra=None) -> List[Dict]:
+    names = list(dict.fromkeys(CANDIDATES + list(extra or [])))
     async with httpx.AsyncClient(headers=UA) as client:
-        res = await asyncio.gather(*(yahoo_daily(client, s + ".NS") for s in CANDIDATES))
+        res = await asyncio.gather(*(yahoo_daily(client, s + ".NS") for s in names))
     out = []
-    for s, d in zip(CANDIDATES, res):
+    for s, d in zip(names, res):
         if not d:
             continue
         ap, atr, to = atr_pct(d["rows"])
