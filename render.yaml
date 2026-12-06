@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: nse-market-maker
+    runtime: python
+    region: singapore          # closest Render region to NSE (Mumbai)
+    plan: free                 # Starter = never sleeps without pings; free relies on keep-alive pings
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn mm.app:app --host 0.0.0.0 --port $PORT --workers 1 --loop uvloop --http httptools
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: FEED
+        value: yahoo           # yahoo = live NSE prices (paper fills); sim = synthetic demo
+      - key: TOP_N
+        value: "8"
+      - key: POLL_S
+        value: "3"
+      - key: KEEPALIVE_S
+        value: "240"
+      - key: DATABASE_URL       # optional Postgres (Neon/Supabase/Render). Empty = SQLite (wiped on redeploy)
+        sync: false
+      - key: DASH_USER
+        sync: false
+      - key: DASH_PASS
+        sync: false

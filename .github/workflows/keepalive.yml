@@ -1,0 +1,15 @@
+name: keep-awake
+# Pings the service every 5 minutes, 24/7, so Render's free plan never idles it.
+# Set repository variable MM_URL = https://<your-service>.onrender.com
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping /health
+        run: |
+          curl -fsS --max-time 60 "${{ vars.MM_URL }}/health" || curl -fsS --max-time 90 "${{ vars.MM_URL }}/health"
