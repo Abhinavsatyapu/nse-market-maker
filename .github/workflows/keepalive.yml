@@ -11,5 +11,7 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Ping /health
+        env:
+          URL: ${{ vars.MM_URL || 'https://nse-market-maker.onrender.com' }}
         run: |
-          curl -fsS --max-time 60 "${{ vars.MM_URL }}/health" || curl -fsS --max-time 90 "${{ vars.MM_URL }}/health"
+          curl -fsS --max-time 60 "${URL}/health" || curl -fsS --max-time 90 "${URL}/health"
