@@ -41,8 +41,13 @@ def atr_pct(rows, n: int = 14):
 async def screen(top_n: int = 8, market: Market = NSE, extra=None) -> List[Dict]:
     names = list(dict.fromkeys(market.candidates + list(extra or [])))
     sfx = market.yahoo_suffix
+    sem = asyncio.Semaphore(15)
+
+    async def one(client, sym):
+        async with sem:
+            return await yahoo_daily(client, sym)
     async with httpx.AsyncClient(headers=UA) as client:
-        res = await asyncio.gather(*(yahoo_daily(client, s + sfx) for s in names))
+        res = await asyncio.gather(*(one(client, s + sfx) for s in names))
     out = []
     unit = market.turnover_unit[0]
     for s, d in zip(names, res):

@@ -21,6 +21,7 @@ import httpx
 
 log = logging.getLogger("feeds")
 YH = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+SPARK = "https://query1.finance.yahoo.com/v8/finance/spark"
 UA = {"User-Agent": "Mozilla/5.0 (compatible; nse-mm-paper/1.0)"}
 INDEX_SYM = "^NSEI"
 
@@ -55,9 +56,38 @@ async def yahoo_daily(client: httpx.AsyncClient, sym: str, days: str = "3mo") ->
         return None
 
 
+async def yahoo_spark(client: httpx.AsyncClient, syms: List[str]) -> Dict[str, Tuple[float, float]]:
+    """Batch last prices for up to 20 symbols in one request. Handles both spark response shapes."""
+    out: Dict[str, Tuple[float, float]] = {}
+    try:
+        r = await client.get(SPARK, params={"symbols": ",".join(syms), "range": "1d", "interval": "1m"}, timeout=8)
+        if r.status_code != 200:
+            return out
+        j = r.json()
+        if isinstance(j, dict) and "spark" in j:                         # v7-style
+            for res in j["spark"].get("result", []) or []:
+                resp = (res.get("response") or [{}])[0]
+                meta = resp.get("meta", {})
+                px = meta.get("regularMarketPrice")
+                if px:
+                    out[res["symbol"]] = (float(px), float(meta.get("regularMarketTime") or time.time()))
+        elif isinstance(j, dict):                                         # v8-style keyed by symbol
+            for sym, d in j.items():
+                if not isinstance(d, dict):
+                    continue
+                closes = [c for c in (d.get("close") or []) if c is not None]
+                ts = [t for t in (d.get("timestamp") or []) if t is not None]
+                if closes:
+                    out[sym] = (float(closes[-1]), float(ts[-1]) if ts else time.time())
+    except Exception as e:  # noqa
+        log.debug("spark %s", e)
+    return out
+
+
 class YahooFeed:
     name = "yahoo"
     latency_note = "Polling, ~2–5 s"
+    batch_ok = True
 
     def __init__(self, symbols: List[str], poll_s: float = 3.0, index_sym: str = INDEX_SYM):
         self.symbols = symbols
@@ -66,13 +96,32 @@ class YahooFeed:
         self.last: Dict[str, float] = {}
         self.last_mkt_time: float = 0.0
 
+    async def _poll(self, client, syms):
+        """Small universes: one request per symbol. Large ones: batched spark requests, falling back
+        to rate-limited per-symbol requests if the batch endpoint is unavailable."""
+        if len(syms) > 15 and self.batch_ok:
+            chunks = [syms[i:i + 20] for i in range(0, len(syms), 20)]
+            got: Dict[str, Tuple[float, float]] = {}
+            for part in await asyncio.gather(*(yahoo_spark(client, c) for c in chunks)):
+                got.update(part)
+            if len(got) >= len(syms) * 0.5:
+                return [got.get(s) for s in syms]
+            log.warning("yahoo spark returned %d/%d — switching to per-symbol polling", len(got), len(syms))
+            self.batch_ok = False
+        sem = asyncio.Semaphore(12)
+
+        async def one(s):
+            async with sem:
+                return await yahoo_last(client, s)
+        return await asyncio.gather(*(one(s) for s in syms))
+
     async def stream(self) -> AsyncIterator[Tick]:
         limits = httpx.Limits(max_connections=20, max_keepalive_connections=20)
         async with httpx.AsyncClient(headers=UA, limits=limits, http2=False) as client:
             while True:
                 t0 = time.time()
                 syms = self.symbols + [self.index_sym]
-                res = await asyncio.gather(*(yahoo_last(client, s) for s in syms))
+                res = await self._poll(client, syms)
                 for s, v in zip(syms, res):
                     if not v:
                         continue

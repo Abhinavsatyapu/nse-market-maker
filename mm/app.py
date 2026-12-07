@@ -160,7 +160,7 @@ class Desk:
         rows = []
         if self.settings["auto_screen"] or not manual:
             try:
-                rows = await screen(top_n=TOP_N, market=self.M, extra=manual)
+                rows = await screen(top_n=self.top_n, market=self.M, extra=manual)
                 if not any(x["selected"] for x in rows):
                     raise RuntimeError("screener returned nothing")
             except Exception as e:
@@ -391,6 +391,11 @@ class Desk:
             return "FLAT"
         return "CLOSED"
 
+    @property
+    def top_n(self) -> int:
+        # US: trade every stock that passes the liquidity filter (feed-limited to 100)
+        return int(os.getenv("TOP_N_" + self.M.code, TOP_N if self.M.code == "NSE" else 100))
+
     def market_info(self) -> dict:
         M = self.M
         return {"code": M.code, "name": M.name, "currency": M.currency, "locale": M.locale,
@@ -425,7 +430,7 @@ class Desk:
                 "running": self.settings["running"], "paused": self.settings["paused"],
                 "dhan_connected": self.dhan_ready(), "dhan_client_id": (cid[:3] + "•••") if cid else "",
                 "dhan_token_set_at": self.settings["dhan_token_set_at"], "finnhub_connected": bool(self.settings.get("finnhub_token")), "pin_required": bool(os.getenv("CONTROL_PIN")),
-                "top_n": TOP_N, "max_symbols": MAX_SYMBOLS,
+                "top_n": self.top_n, "max_symbols": MAX_SYMBOLS,
                 "cfg_overrides": self.settings.get("cfg", {}), "stock_overrides": self.settings.get("overrides", {}),
             },
         }

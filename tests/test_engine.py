@@ -98,3 +98,21 @@ def test_us_market_full_day_flat_and_sessions():
     t = e.totals()
     assert pre_quotes == 0 and t["fills"] > 20 and t["open_positions"] == 0
     assert all(b.tick == 0.01 for b in e.books.values())
+
+
+def test_yahoo_spark_parsing_both_shapes():
+    import asyncio
+    import httpx
+    from mm.feeds import yahoo_spark
+
+    v8 = {"AAPL": {"symbol": "AAPL", "timestamp": [1, 2], "close": [200.0, 201.5]},
+          "TSLA": {"symbol": "TSLA", "timestamp": [1, 2], "close": [400.0, None]}}
+    v7 = {"spark": {"result": [{"symbol": "NVDA", "response": [{"meta": {"regularMarketPrice": 180.25,
+                                                                        "regularMarketTime": 5}}]}]}}
+
+    async def run(payload):
+        tr = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+        async with httpx.AsyncClient(transport=tr) as c:
+            return await yahoo_spark(c, ["X"])
+    a, b = asyncio.run(run(v8)), asyncio.run(run(v7))
+    assert a["AAPL"] == (201.5, 2.0) and a["TSLA"][0] == 400.0 and b["NVDA"][0] == 180.25
