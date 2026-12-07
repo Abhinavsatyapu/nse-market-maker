@@ -101,6 +101,9 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
         <div class="kv m" id="fhKv" style="margin-bottom:8px"></div>
         <input class="in" id="fTok" placeholder="Paste Finnhub API key" type="password" style="margin-bottom:6px">
         <button class="btn go" id="bFh">Connect Finnhub</button>
+        <input class="in" id="tiTok" placeholder="Tiingo API key: live IEX bid/ask + trades, every ticker" type="password" style="margin:10px 0 6px">
+        <button class="btn go" id="bTi">Connect Tiingo (recommended)</button>
+        <div class="note">tiingo.com → sign up free → API → Token. To get live quotes (bid/ask) as well as trades, accept IEX's market-data agreement in your Tiingo account settings.</div>
         <input class="in" id="avTok" placeholder="Alpha Vantage key (real-time bid/ask = live book)" type="password" style="margin:10px 0 6px">
         <button class="btn go" id="bAv">Connect live order book</button>
         <div class="note">Live bid/ask for every US ticker needs an Alpha Vantage plan that includes "Realtime US Market Data".</div>
@@ -342,7 +345,7 @@ function renderCtl(){const c=S.controls;if(picks===null){picks=[...c.symbols];$(
   $('dirty').textContent=dirty?'Unsaved changes':'';
   $('ctlStatus').innerHTML=(c.running?'<span class="pos">● RUNNING</span>':'<span class="amb">● STOPPED</span>')+` · feed <b>${S.feed}</b> (${S.feed_status})`;
   $('bRun').textContent=c.running?'❚❚ Stop':'▶ Start';$('bRun').className='btn '+(c.running?'stop':'go');
-  if($('fhKv'))$('fhKv').innerHTML=[['Live book (Alpha Vantage)',c.av_connected?'<span class="pos">key set</span>':'<span class="amb">not connected</span>'],['Finnhub',c.finnhub_connected?'<span class="pos">key set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Feed',S.feed],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('');
+  if($('fhKv'))$('fhKv').innerHTML=[['Tiingo IEX (bid/ask)',c.tiingo_connected?'<span class="pos">key set</span>':'<span class="amb">not connected</span>'],['Live book (Alpha Vantage)',c.av_connected?'<span class="pos">key set</span>':'<span class="amb">not connected</span>'],['Finnhub',c.finnhub_connected?'<span class="pos">key set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Feed',S.feed],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('');
   $('feedKv').innerHTML=[['Dhan',c.dhan_connected?'<span class="pos">credentials set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Client',c.dhan_client_id||'—'],['Token set',c.dhan_token_set_at?c.dhan_token_set_at.slice(0,16).replace('T',' '):'—'],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('')}
 $('chips').addEventListener('click',e=>{const b=e.target.closest('[data-rm]');if(b){picks=picks.filter(x=>x!==b.dataset.rm);dirty=true;renderCtl()}});
 let qT;$('q').addEventListener('input',e=>{clearTimeout(qT);const v=e.target.value.trim();if(!v){$('res').style.display='none';return}
@@ -361,6 +364,7 @@ $('bCancelStart').onclick=()=>$('startModal').style.display='none';
 $('bGo').onclick=async()=>{const v={};document.querySelectorAll('[data-st]').forEach(i=>{if(i.value!==''&&String(S.config[i.dataset.st])!==i.value)v[i.dataset.st]=i.value});
   if(Object.keys(v).length){ if(!await ctl({action:'params',values:v})) return; }
   if(await ctl({action:'start'})) $('startModal').style.display='none'; };
+$('bTi').onclick=async()=>{if(await ctl({action:'tiingo',token:$('tiTok').value})){$('tiTok').value=''}};
 $('bAv').onclick=async()=>{if(await ctl({action:'alphavantage',token:$('avTok').value})){$('avTok').value=''}};
 $('bFh').onclick=async()=>{if(await ctl({action:'finnhub',token:$('fTok').value})){$('fTok').value=''}};
 $('bDhan').onclick=async()=>{if(await ctl({action:'dhan',client_id:$('dCid').value,token:$('dTok').value})){$('dTok').value=''}};

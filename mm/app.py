@@ -39,7 +39,7 @@ from .feeds import SimFeed, UA, YahooFeed, yahoo_daily
 from .store import Store, days, decisions, events as ev_table, fills as fill_table, trades as trade_table
 from .universe import atr_pct, fallback_universe, screen
 from .markets import MARKETS, NSE, US, Market
-from .feeds import AlphaVantageBookFeed, FinnhubFeed, av_bidask
+from .feeds import AlphaVantageBookFeed, FinnhubFeed, TiingoIEXFeed, av_bidask
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
@@ -81,6 +81,7 @@ class Desk:
             "overrides": s.get("overrides", {}),
             "finnhub_token": s.get("finnhub_token") or os.getenv("FINNHUB_TOKEN", ""),
             "av_key": s.get("av_key") or os.getenv("ALPHAVANTAGE_API_KEY", ""),
+            "tiingo_key": s.get("tiingo_key") or os.getenv("TIINGO_API_KEY", ""),
         }
         self._apply_cfg()
         self.universe: list = []
@@ -256,6 +257,9 @@ class Desk:
     async def make_feed(self):
         syms = list(self.engine.books.keys())
         if self.M.code == "US":
+            tk = self.settings.get("tiingo_key")
+            if tk and FEED_MODE in ("auto", "tiingo"):
+                return TiingoIEXFeed(tk, syms, threshold=int(os.getenv("TIINGO_THRESHOLD", "5")))
             avk = self.settings.get("av_key")
             if avk and FEED_MODE in ("auto", "alphavantage"):
                 async with httpx.AsyncClient(headers=UA) as c:
@@ -492,7 +496,7 @@ class Desk:
                 "auto_screen": self.settings["auto_screen"], "symbols": self.settings["symbols"],
                 "running": self.settings["running"], "paused": self.settings["paused"],
                 "dhan_connected": self.dhan_ready(), "dhan_client_id": (cid[:3] + "•••") if cid else "",
-                "dhan_token_set_at": self.settings["dhan_token_set_at"], "finnhub_connected": bool(self.settings.get("finnhub_token")), "av_connected": bool(self.settings.get("av_key")), "pin_required": bool(os.getenv("CONTROL_PIN")),
+                "dhan_token_set_at": self.settings["dhan_token_set_at"], "finnhub_connected": bool(self.settings.get("finnhub_token")), "av_connected": bool(self.settings.get("av_key")), "tiingo_connected": bool(self.settings.get("tiingo_key")), "pin_required": bool(os.getenv("CONTROL_PIN")),
                 "top_n": self.top_n, "max_symbols": MAX_SYMBOLS,
                 "cfg_overrides": self.settings.get("cfg", {}), "stock_overrides": self.settings.get("overrides", {}),
             },
@@ -698,6 +702,14 @@ async def api_control(request: Request):
         desk.save("dhan_client_id", "dhan_token", "dhan_token_set_at")
         desk.reload.set()
         msg = "Dhan credentials saved: switching to the 20-level order-book feed"
+    elif act == "tiingo":
+        tok = body.get("token", "").strip()
+        if not tok:
+            return JSONResponse({"ok": False, "error": "Key is empty"}, status_code=400)
+        s["tiingo_key"] = tok
+        desk.save("tiingo_key")
+        desk.reload.set()
+        msg = "Tiingo key saved: connecting to the IEX real-time bid/ask + trades WebSocket"
     elif act == "alphavantage":
         tok = body.get("token", "").strip()
         if not tok:

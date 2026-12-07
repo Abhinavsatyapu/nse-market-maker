@@ -309,3 +309,72 @@ class AlphaVantageBookFeed:
                     else:
                         yield ("book", sym, ([(b, bs, 1)], [(a, as_, 1)]), ts)
                 await asyncio.sleep(max(0.3, self.poll_s - (time.time() - t0)))
+
+
+class TiingoIEXFeed:
+    """Tiingo IEX firehose over WebSocket: real-time IEX top-of-book (bid/ask + sizes) and trades for
+    every subscribed US ticker, event-driven. thresholdLevel 5 = all trades + major quote updates
+    (0 = every quote update); both need the free IEX market-data agreement on the Tiingo account."""
+    name = "tiingo-iex"
+    latency_note = "Tiingo IEX WebSocket (event-driven, IEX top-of-book)"
+    URL = "wss://api.tiingo.com/iex"
+
+    def __init__(self, token: str, symbols: List[str], index_proxy: str = "SPY", threshold: int = 5):
+        self.token, self.symbols, self.index_proxy, self.threshold = token, symbols, index_proxy, threshold
+        self.status, self.stop, self.last_mkt_time = "init", False, 0.0
+        self.quotes = 0
+        self.book: Dict[str, list] = {}
+
+    async def stream(self) -> AsyncIterator[tuple]:
+        import json as _json
+        import websockets
+        backoff = 1.0
+        while not self.stop:
+            try:
+                self.status = "connecting"
+                async with websockets.connect(self.URL, ping_interval=20, ping_timeout=20, open_timeout=15,
+                                              max_size=2 ** 22) as ws:
+                    await ws.send(_json.dumps({"eventName": "subscribe", "authorization": self.token,
+                                               "eventData": {"thresholdLevel": self.threshold,
+                                                             "tickers": [s.lower() for s in self.symbols + [self.index_proxy]]}}))
+                    self.status = "connected"
+                    backoff = 1.0
+                    async for raw in ws:
+                        if self.stop:
+                            break
+                        m = _json.loads(raw)
+                        mt = m.get("messageType")
+                        if mt == "E" or (mt == "I" and m.get("response", {}).get("code", 200) >= 400):
+                            self.status = "error: " + str(m.get("response", {}).get("message", m))[:120]
+                            continue
+                        if mt != "A":
+                            continue
+                        d = m.get("data") or []
+                        if not d or not isinstance(d, list):
+                            continue
+                        if isinstance(d[0], str) and d[0] in ("Q", "T", "B") and len(d) > 9:
+                            kind, ts = d[0], (d[2] or 0) / 1e9 or time.time()
+                            sym = str(d[3]).upper()
+                            self.last_mkt_time = ts
+                            if kind == "Q" and d[5] and d[7]:
+                                self.quotes += 1
+                                self.status = "connected · quotes"
+                                bid, bsz, ask, asz = float(d[5]), int(d[4] or 1), float(d[7]), int(d[8] or 1)
+                                if sym == self.index_proxy:
+                                    yield ("index", sym, (bid + ask) / 2, ts)
+                                elif ask >= bid > 0:
+                                    yield ("book", sym, ([(bid, bsz, 1)], [(ask, asz, 1)]), ts)
+                            elif kind == "T" and d[9]:
+                                px = float(d[9])
+                                yield ("index" if sym == self.index_proxy else "stock", sym, px, ts)
+                        elif len(d) >= 3 and isinstance(d[1], str):        # reference-price format (level 6)
+                            sym, px = d[1].upper(), float(d[2])
+                            self.last_mkt_time = time.time()
+                            yield ("index" if sym == self.index_proxy else "stock", sym, px, time.time())
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.status = f"error: {type(e).__name__}: {str(e)[:100]}"
+                log.warning("tiingo feed error: %s — reconnecting in %.0fs", e, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)

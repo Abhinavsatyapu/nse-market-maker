@@ -29,6 +29,8 @@ jobs:
       WORKFLOW_FILE: run-desk.yml
       CONTROL_PIN: ${{ secrets.CONTROL_PIN }}
       FINNHUB_TOKEN: ${{ secrets.FINNHUB_TOKEN }}
+      TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+      ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
       DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
       DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
       STATE_KEY: ${{ secrets.STATE_KEY }}

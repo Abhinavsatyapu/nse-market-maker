@@ -104,3 +104,36 @@ def test_pump_survives_consumer_timeouts():
         return got
 
     assert len(asyncio.run(run())) == 3
+
+
+def test_tiingo_feed_parses_quotes_and_trades():
+    import websockets
+    from mm.feeds import TiingoIEXFeed
+
+    async def run():
+        async def handler(ws):
+            sub = json.loads(await ws.recv())
+            assert sub["eventData"]["tickers"][0] == "sofi"
+            await ws.send(json.dumps({"messageType": "I", "response": {"code": 200, "message": "Success"}}))
+            await ws.send(json.dumps({"messageType": "A", "service": "iex", "data":
+                ["Q", "2026-12-07T14:31:00Z", 1796650260000000000, "sofi", 300, 28.40, 28.405, 28.41, 500,
+                 None, None, 0, 0, None, None, None]}))
+            await ws.send(json.dumps({"messageType": "A", "service": "iex", "data":
+                ["T", "2026-12-07T14:31:01Z", 1796650261000000000, "spy", None, None, None, None, None,
+                 680.5, 100, 0, 0, 0, 0, 0]}))
+            await asyncio.sleep(0.5)
+
+        async with websockets.serve(handler, "127.0.0.1", 8766):
+            f = TiingoIEXFeed("k", ["SOFI"])
+            f.URL = "ws://127.0.0.1:8766"
+            out = []
+            async for it in f.stream():
+                out.append(it)
+                if len(out) == 2:
+                    f.stop = True
+                    break
+            return out
+
+    out = asyncio.run(run())
+    assert out[0][0] == "book" and out[0][1] == "SOFI" and out[0][2][0][0] == (28.40, 300, 1)
+    assert out[1] == ("index", "SPY", 680.5, out[1][3])
