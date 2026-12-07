@@ -241,18 +241,20 @@ class Desk:
             self.feed_note = self.feed.latency_note
             last_snap = last_hb = 0.0
             reloaded = False
-            stream = self.feed.stream()
+            q: asyncio.Queue = asyncio.Queue(maxsize=50_000)
+            pump = asyncio.create_task(pump_feed(self.feed.stream(), q))
             while True:
                 try:
-                    kind, sym, payload, ts = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
-                    got = True
+                    item = await asyncio.wait_for(q.get(), timeout=1.0)   # cancelling q.get() is safe
                 except asyncio.TimeoutError:
-                    got = False
-                except StopAsyncIteration:
+                    item = None
+                if item is StopAsyncIteration:
+                    self.engine.event("INFO", "Feed ended unexpectedly → restarting it")
                     break
                 clk = ck.clock_seconds()
                 self.phase = self._phase(clk)
-                if got:
+                if item is not None:
+                    kind, sym, payload, ts = item
                     self.handle(kind, sym, payload, ts, clk)
                 now_t = time.time()
                 if now_t - last_hb >= 1.0:
@@ -274,10 +276,9 @@ class Desk:
                     break
             if hasattr(self.feed, "stop"):
                 self.feed.stop = True
-            try:
-                await stream.aclose()
-            except Exception:
-                pass
+            pump.cancel()
+            if item is StopAsyncIteration and clk < CLOSE and not self.holiday:
+                reloaded = True          # feed died mid-session → rebuild & reconnect
             if reloaded:
                 self._carry_and_flatten()
                 continue
@@ -397,6 +398,24 @@ class Desk:
 
 
 desk: Desk | None = None
+
+
+async def pump_feed(stream, q: asyncio.Queue):
+    """Drive a feed's async generator in its own task so consumer timeouts never cancel it."""
+    try:
+        async for item in stream:
+            if q.full():
+                q.get_nowait()          # drop oldest rather than block the feed
+            q.put_nowait(item)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.warning("feed crashed: %s", e)
+    finally:
+        try:
+            q.put_nowait(StopAsyncIteration)
+        except Exception:
+            pass
 
 
 async def keep_awake():

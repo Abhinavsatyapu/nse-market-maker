@@ -78,3 +78,29 @@ def test_dhan_feed_against_local_ws():
     assert sub["RequestCode"] == 23 and sub["InstrumentCount"] == 2
     assert out[0][0] == "book" and out[0][1] == "TATASTEEL.NS" and out[0][2][0][0][0] == 500.0
     assert out[1][0] == "index" and 26000.0 < out[1][2] < 26000.2
+
+
+def test_pump_survives_consumer_timeouts():
+    from mm.app import pump_feed
+
+    async def slow_feed():
+        for i in range(3):
+            await asyncio.sleep(0.3)      # slower than the consumer's timeout
+            yield ("stock", "X.NS", 100.0 + i, 0.0)
+
+    async def run():
+        q = asyncio.Queue()
+        t = asyncio.create_task(pump_feed(slow_feed(), q))
+        got = []
+        while True:
+            try:
+                item = await asyncio.wait_for(q.get(), timeout=0.1)
+            except asyncio.TimeoutError:
+                continue
+            if item is StopAsyncIteration:
+                break
+            got.append(item)
+        await t
+        return got
+
+    assert len(asyncio.run(run())) == 3
