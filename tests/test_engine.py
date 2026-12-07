@@ -163,3 +163,20 @@ def test_fixed_shares_and_target_spread():
     b = e.books["F"]
     e.on_tick("F", 12.0, 11 * 3600)
     assert b.clip == 1000 and b.ask - b.bid >= 0.10 - 1e-9
+
+
+def test_reset_all_clears_pnl_and_kill_latch():
+    e, _ = run_day(max_daily_loss=1.0)          # tiny limit: the desk gets killed during the day
+    assert e.killed and e.totals()["fills"] > 0
+    e.reset_all()
+    t = e.totals()
+    assert not e.killed and t["fills"] == 0 and t["trades"] == 0 and t["realized"] == 0
+    assert all(b.inv == 0 and b.cash == 0 and not b.loss_hit for b in e.books.values())
+    assert not e.trades and not e.fill_log
+
+
+def test_quote_notional_cap():
+    from mm.engine import clip_for
+    c = Config(clip_shares=1000, max_quote_notional=60_000)
+    assert clip_for(c, 20) == 1000 and clip_for(c, 700) == 85
+    assert clip_for(Config(clip_shares=1000), 700) == 1000      # no cap set: unchanged

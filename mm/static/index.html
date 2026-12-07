@@ -155,7 +155,7 @@ tbody tr:nth-child(even){background:rgba(255,255,255,.012)}
       </div>
       <div>
         <div class="mu" style="margin-bottom:4px">Run controls</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px"><button class="btn go" id="bStart">▶ Start bot</button><button class="btn stop" id="bStop">❚❚ Stop bot</button><button class="btn kill" id="bKill2">KILL: flatten all</button></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px"><button class="btn go" id="bStart">▶ Start bot</button><button class="btn stop" id="bStop">❚❚ Stop bot</button><button class="btn kill" id="bKill2">KILL: flatten all</button><button class="btn" id="bReset" title="Set today's P&L, trades and fills back to 0 and clear the kill switch">↺ Reset to 0</button></div>
         <div class="note">Stop = no new positions; existing ones are worked out with reducing quotes. Kill = cancel everything and flatten immediately. Pause or resume single stocks in the Quote monitor. Controls need your PIN once per device.</div>
         <button class="btn" id="bPin" style="margin-top:6px">Change PIN on this device</button>
       </div>
@@ -426,8 +426,8 @@ $('auto').addEventListener('change',()=>{dirty=true;renderCtl()});
 $('bSave').onclick=async()=>{if(await ctl({action:'set_symbols',symbols:picks,auto_screen:$('auto').checked})){dirty=false;renderCtl()}};
 $('bStart').onclick=()=>openStart();$('bStop').onclick=()=>ctl({action:'stop'});
 $('bRun').onclick=()=>S.controls.running?ctl({action:'stop'}):openStart();
-const kill=()=>{if(confirmKill())ctl({action:'kill'})};function confirmKill(){return window.confirm('KILL SWITCH: cancel all quotes and flatten every position now?')}
-$('bKill').onclick=kill;$('bKill2').onclick=kill;
+const kill=()=>{if(confirmKill())ctl({action:'kill'})};const resetAll=()=>{if(window.confirm('Reset to 0: clear today\'s P&L, trades and fills, and the kill switch? Settings and stocks are kept.'))ctl({action:'reset'})};function confirmKill(){return window.confirm('KILL SWITCH: cancel all quotes and flatten every position now?')}
+$('bKill').onclick=kill;$('bKill2').onclick=kill;$('bReset').onclick=resetAll;
 const SKEYS=[['clip_shares','Shares per quote'],['target_spread','Target spread (price units)'],['universe_max_price','Max stock price'],['clip_notional','Quote size per clip (money)'],['max_clips','Max inventory (clips)'],['vol_spread_mult','Spread ≥ × 1-min σ'],['edge_margin','Spread ≥ × charge break-even'],['skew_spreads_at_max','Inventory skew at max (spreads)'],['widen_at','Radar: widen at ≥'],['pull_at','Radar: cancel side at ≥'],['widen_mult','Widen multiplier'],['refill_spreads','Refill distance (spreads)'],['max_symbol_loss','Stock loss limit'],['max_daily_loss','Desk daily loss limit'],['max_gross_notional','Desk gross limit'],['fee_bps_per_side','Charges bps / side'],['max_gap_pct','Gap filter %']];
 function openStart(){ $('pfStart').innerHTML=SKEYS.map(([k,l])=>`<div><label>${l}</label><input class="in m" data-st="${k}" value="${S.config[k]}"><div class="note" style="margin-top:3px">${PHELP[k]||''}</div></div>`).join(''); $('startModal').style.display='flex'; }
 $('bCancelStart').onclick=()=>$('startModal').style.display='none';

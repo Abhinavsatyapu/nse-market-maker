@@ -34,6 +34,14 @@ def hms_(sec: int) -> str:
     return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}"
 
 
+def clip_for(c: "Config", price: float) -> int:
+    """Shares per quote: fixed shares (or money / price), never more than max_quote_notional / price."""
+    q = int(c.clip_shares) if c.clip_shares > 0 else max(1, int(c.clip_notional // price)) if price else 1
+    if c.max_quote_notional > 0 and price > 0:
+        q = min(q, max(1, int(c.max_quote_notional // price)))
+    return max(1, q)
+
+
 def rnd_tick(x: float, t: float) -> float:
     return round(round(x / t) * t, 4)
 
@@ -42,6 +50,7 @@ def rnd_tick(x: float, t: float) -> float:
 class Config:
     clip_notional: float = 50_000.0     # money per quote (used when clip_shares = 0)
     clip_shares: int = 0                # fixed shares per quote (overrides clip_notional when > 0)
+    max_quote_notional: float = 0.0     # cap on money per quote: shares = min(clip, this / price); 0 = no cap
     target_spread: float = 0.0          # absolute spread floor in price units (e.g. 0.10 = 10 cents); 0 = off
     universe_max_price: float = 0.0     # screener: skip stocks priced above this (0 = no cap)
     max_clips: int = 6                  # inventory cap, in clips, each side
@@ -254,7 +263,7 @@ class Engine:
         b.prev_close = b.prev_close or price
         b.tick = self.M.tick(price)
         c = self.cfg_for(b)
-        b.clip = int(c.clip_shares) if c.clip_shares > 0 else max(1, int(c.clip_notional // price))
+        b.clip = clip_for(c, price)
         if not b.sigma_day:
             b.sigma_day = sigma_day or price * 0.02   # unknown ATR → assume 2%/day until screener data exists
 
@@ -276,7 +285,20 @@ class Engine:
         b.overrides = {k: v for k, v in ov.items() if hasattr(self.cfg, k) and v not in (None, "")}
         if b.last and b.inv == 0:
             c = self.cfg_for(b)
-            b.clip = int(c.clip_shares) if c.clip_shares > 0 else max(1, int(c.clip_notional // b.last))
+            b.clip = clip_for(c, b.last)
+
+    def reset_all(self):
+        """Operator reset to zero: today's P&L, trades, fills, events and the kill latch are cleared; settings kept."""
+        self.reset_day()
+        self.killed = False
+        self._trade_id = 0
+        for b in self.books.values():
+            b.loss_hit = False
+            b.quote_msgs = 0
+            b.secs = b.secs_two = 0
+            b.last_buy = b.last_sell = (0, 0.0)
+            if b.last:
+                b.clip = clip_for(self.cfg_for(b), b.last)
 
     def kill(self, why: str):
         """Desk stop: cancel all quotes, flatten every position, disable quoting."""

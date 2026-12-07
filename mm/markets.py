@@ -106,7 +106,7 @@ US = Market(
     min_turnover=300e6, turnover_unit=(1e6, "$ M/day"), min_price=5.0,
     # Desk preset: 1,000 shares per quote, $0.10 spread target, liquid stocks priced $5–$60
     cfg_defaults={"clip_shares": 1000, "target_spread": 0.10, "universe_max_price": 60.0,
-                  "clip_notional": 10_000.0, "max_clips": 3, "vol_spread_mult": 0.5, "edge_margin": 1.25,
+                  "clip_notional": 10_000.0, "max_quote_notional": 60_000.0, "max_clips": 3, "vol_spread_mult": 0.5, "edge_margin": 1.25,
                   "skew_spreads_at_max": 2.0, "refill_spreads": 1.0, "widen_at": 0.45, "pull_at": 0.70,
                   "widen_mult": 2.0, "requote_ticks": 2, "max_symbol_loss": 1_500.0, "max_daily_loss": 7_500.0,
                   "max_gross_notional": 1_500_000.0, "fee_bps_per_side": 0.15, "max_gap_pct": 4.0},

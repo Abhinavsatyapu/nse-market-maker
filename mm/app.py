@@ -674,6 +674,13 @@ async def api_control(request: Request):
         desk.apply_flags()
         desk.engine.kill("manual KILL SWITCH")
         msg = "KILL SWITCH: quotes cancelled, all inventory flattened, bot stopped"
+    elif act == "reset":
+        # back to zero for today: P&L, trades, fills, events and the kill latch cleared; settings, symbols and keys kept
+        s["running"] = False
+        desk.save("running")
+        desk.engine.reset_all()
+        desk.apply_flags()
+        msg = "RESET: P&L, trades and fills set to 0 and the kill switch cleared. Press Start to trade."
     elif act == "params":
         sym = (body.get("sym") or "").upper().replace(".NS", "")
         vals = {k: v for k, v in (body.get("values") or {}).items() if hasattr(desk.cfg, k)}
