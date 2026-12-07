@@ -76,25 +76,43 @@ def other_active_run() -> bool:
     return False
 
 
+STYLE = "body{background:#07090e;color:#dfe6f3;font:16px -apple-system,sans-serif;padding:40px}a{color:#4da3ff}" \
+        ".card{display:inline-block;margin:10px 14px 0 0;padding:22px 28px;border:1px solid #1e2839;border-radius:12px;" \
+        "background:#0e131d;font-size:20px;font-weight:600;text-decoration:none}"
+
+
+def _page(title, head, body):
+    return (f'<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,'
+            f'initial-scale=1"><title>{title}</title>{head}<style>{STYLE}</style></head><body>{body}</body></html>')
+
+
 def publish(url: str | None, note: str):
     if os.getenv("NO_PUBLISH") == "1":
         print("PUBLISH", url, note)
         return
-    DOCS.mkdir(exist_ok=True)
     now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M IST")
-    if url:
-        body = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Market-Making Desk</title><meta http-equiv="refresh" content="0; url={url}/">
-<style>body{{background:#07090e;color:#dfe6f3;font:16px -apple-system,sans-serif;padding:40px}}a{{color:#4da3ff}}</style></head>
-<body><h2>Market-Making Desk is live</h2><p>Redirecting… <a href="{url}/">NSE desk</a> · <a href="{url}/us/">US desk</a></p>
-<p style="color:#7d8aa5">Live since {now}. {note}</p></body></html>"""
-    else:
-        body = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Market-Making Desk</title><meta http-equiv="refresh" content="120">
-<style>body{{background:#07090e;color:#dfe6f3;font:16px -apple-system,sans-serif;padding:40px}}</style></head>
-<body><h2>Desk is offline between sessions</h2><p>{note}</p><p style="color:#7d8aa5">Updated {now}. This page refreshes every 2 minutes.</p>
-<p>It starts automatically ~40 min before NSE (09:00 IST) and US (09:00 ET) sessions, Mon–Fri.</p></body></html>"""
-    (DOCS / "index.html").write_text(body)
+    pages = {
+        "": ("Market-Making Desks", ""),
+        "india": ("Indian Stocks — NSE Market-Making Desk", "/"),
+        "us": ("US Stocks — Market-Making Desk", "/us/"),
+    }
+    for sub, (title, path) in pages.items():
+        d = DOCS / sub if sub else DOCS
+        d.mkdir(parents=True, exist_ok=True)
+        if not sub:
+            body = (f"<h2>Market-Making Desks</h2><a class='card' href='india/'>🇮🇳 Indian Stocks (NSE)</a>"
+                    f"<a class='card' href='us/'>🇺🇸 US Stocks</a><p style='color:#7d8aa5'>"
+                    f"{'Live since ' + now if url else 'Offline between sessions · updated ' + now}</p>")
+            html = _page(title, "", body)
+        elif url:
+            html = _page(title, f'<meta http-equiv="refresh" content="0; url={url}{path}">',
+                         f"<h2>{title}</h2><p>Opening the live desk… <a href='{url}{path}'>tap here</a> if it doesn't open.</p>")
+        else:
+            html = _page(title, '<meta http-equiv="refresh" content="120">',
+                         f"<h2>{title}</h2><p>Offline between sessions. {note}</p><p style='color:#7d8aa5'>Updated {now}. "
+                         "Starts automatically ~40 min before the session (NSE 09:00 IST · US 09:00 ET), Mon–Fri. "
+                         "This page refreshes every 2 minutes.</p>")
+        (d / "index.html").write_text(html)
     (DOCS / "live.json").write_text(json.dumps({"url": url, "updated": now, "note": note}))
     for _ in range(4):
         subprocess.run(["git", "add", "docs"], cwd=ROOT)

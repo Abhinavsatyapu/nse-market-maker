@@ -55,7 +55,6 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
 </head>
 <body>
 <div class="top">
-  <span class="tabs"><a href="/" id="tabNSE" class="tab">🇮🇳 NSE</a><a href="/us/" id="tabUS" class="tab">🇺🇸 US</a></span>
   <div class="brand"><span id="brandName">NSE</span> MARKET-MAKING DESK <span>· A-S quoting · toxic-flow radar · flat overnight</span></div>
   <span class="chip m" id="clk">--:--:-- IST</span>
   <span class="chip"><span class="dot" id="phDot"></span><b id="ph">—</b></span>
@@ -168,7 +167,7 @@ const hms=s=>{s=Math.max(0,s|0);return String(s/3600|0).padStart(2,'0')+':'+Stri
 let T={pre:9*3600,open:9*3600+15*60,guard:9*3600+20*60,unwind:15*3600+15*60,flat:15*3600+20*60,close:15*3600+30*60};
 const hm=t=>String(t/3600|0).padStart(2,'0')+':'+String(t%3600/60|0).padStart(2,'0');
 const IS_US=location.pathname.startsWith('/us');
-(IS_US?document.getElementById('tabUS'):document.getElementById('tabNSE')).classList.add('on');
+
 let S=null, sel=null, bookHist=[], lastBookFetch=0;
 
 function timeline(clk){
@@ -185,7 +184,7 @@ function kpi(l,v,c,s){return `<div class="k"><div class="l">${l}</div><div class
 function render(){
   const t=S.totals;
   if(S.market){const m=S.market;CUR=m.currency;LOC=m.locale;TZL=m.code==='US'?'ET':'IST';IDX=m.index_label;T={pre:m.sessions.pre,open:m.sessions.open,guard:m.sessions.guard,unwind:m.sessions.unwind,flat:m.sessions.flat,close:m.sessions.close};
-    document.querySelectorAll('.cur').forEach(e=>e.textContent=CUR);document.querySelectorAll('.mkt').forEach(e=>e.textContent=m.code);$('brandName').textContent=m.code;$('toLbl').textContent=m.turnover_label;$('q').placeholder=m.code==='US'?'Search e.g. TSLA, NVDA, PLTR, COIN…':'Search e.g. TATA, ADANI, SAIL, IRFC…';document.title=m.code+' Market-Making Desk';
+    document.querySelectorAll('.cur').forEach(e=>e.textContent=CUR);document.querySelectorAll('.mkt').forEach(e=>e.textContent=m.code);$('brandName').textContent=m.code==='US'?'🇺🇸 US STOCKS':'🇮🇳 INDIAN STOCKS (NSE)';$('toLbl').textContent=m.turnover_label;$('q').placeholder=m.code==='US'?'Search e.g. TSLA, NVDA, PLTR, COIN…':'Search e.g. TATA, ADANI, SAIL, IRFC…';document.title=m.code+' Market-Making Desk';
     $('dhanBox').style.display=m.code==='NSE'?'':'none';$('fhBox').style.display=m.code==='US'?'':'none';}
   $('clk').textContent=S.clock_hms+' '+TZL; $('ph').textContent=S.phase; $('phDot').style.background=phaseColor[S.phase]||'#7d8aa5';
   $('exec').textContent=S.execution+' EXECUTION'; $('feed').textContent='feed: '+S.feed+(S.feed_note?' · '+S.feed_note:'');
