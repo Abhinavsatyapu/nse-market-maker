@@ -443,7 +443,16 @@ async function tick(){
   try{ S=await (await fetch('api/state'+(sel?'?sel='+encodeURIComponent(sel):''),{cache:'no-store'})).json();
     if(sel && Date.now()-lastBookFetch>3000){lastBookFetch=Date.now(); bookHist=(await (await fetch('api/book/'+encodeURIComponent(sel))).json()).hist}
     render();
-  }catch(e){ $('ph').textContent='RECONNECTING'; }
+    FAILS=0;
+  }catch(e){ $('ph').textContent='RECONNECTING'; FAILS++; if(FAILS%10===0) followDesk(); }
+}
+// The bot moves to a fresh run every few hours (new tunnel address). If this address stops answering,
+// look up the current one on GitHub Pages and jump there, keeping the same desk (/ or /us/).
+let FAILS=0;
+async function followDesk(){
+  try{const j=await (await fetch('https://abhinavsatyapu.github.io/nse-market-maker/live.json?t='+Date.now(),{cache:'no-store'})).json();
+    if(j.url && !location.href.startsWith(j.url)){ $('ph').textContent='MOVING TO NEW RUN…'; location.href=j.url+location.pathname+location.hash; }
+  }catch(e){}
 }
 async function loadHist(){ try{ const H=await (await fetch('api/history')).json();
   $('hist').querySelector('tbody').innerHTML=H.length?H.map(d=>`<tr><td>${d.day}</td><td class="${cls(d.net)}">${rs(d.net)}</td><td>${d.fills}</td><td>${f2(d.markout_ticks&&d.markout_ticks[60],2)}</td><td>${d.open_positions}</td></tr>`).join(''):'<tr><td colspan="5" class="mu">No closed days yet</td></tr>'; }catch(e){} }
