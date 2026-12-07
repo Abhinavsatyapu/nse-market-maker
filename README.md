@@ -58,7 +58,14 @@ FEED=yahoo uvicorn mm.app:app --port 8000               # live NSE prices (marke
 pytest -q
 ```
 
-## Deploy (Render, never sleeps)
+## Deploy free, always-on (Northflank Sandbox)
+1. northflank.com → sign up with GitHub (free Sandbox plan) → **Create project** (region closest to India).
+2. **Create service → Combined service** → repo `Abhinavsatyapu/nse-market-maker`, branch `main`,
+   build type **Dockerfile** (`/Dockerfile`), port **8080** (HTTP, public).
+3. Environment: `CONTROL_PIN`, optional `FINNHUB_TOKEN`, `DHAN_CLIENT_ID`, `DHAN_ACCESS_TOKEN`, `DATABASE_URL`,
+   and `PUBLIC_URL` = the service's public URL (enables the self-ping keep-awake).
+
+## Deploy (Render)
 1. Push this repo to GitHub → Render → New → Blueprint → pick the repo (`render.yaml`).
 2. Optional env: `DATABASE_URL` (Postgres — keeps history across redeploys),
    `DASH_USER` / `DASH_PASS` (password-protect the dashboard).
