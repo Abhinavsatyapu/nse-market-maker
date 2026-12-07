@@ -135,21 +135,32 @@ def code_changed() -> bool:
         return False
 
 
-def start_tunnel():
+def _one_tunnel():
     log = open(STATE / "cloudflared.log", "w+")
+    p = subprocess.Popen(["cloudflared", "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://localhost:8080"],
+                         stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(45):
+        time.sleep(1)
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", (STATE / "cloudflared.log").read_text())
+        if m:
+            time.sleep(3)          # let the edge register the hostname before publishing it
+            return p, m.group(0)
+        if p.poll() is not None:
+            break
+    p.kill()
+    print("tunnel attempt failed:", (STATE / "cloudflared.log").read_text()[-400:])
+    return None, None
+
+
+def start_tunnel():
     if os.getenv("NO_TUNNEL") == "1":
         return subprocess.Popen(["sleep", "100000"]), "http://local-test"
-    p = subprocess.Popen(["cloudflared", "tunnel", "--no-autoupdate", "--url", "http://localhost:8080"],
-                         stdout=log, stderr=subprocess.STDOUT)
-    url = None
-    for _ in range(90):
-        time.sleep(1)
-        txt = (STATE / "cloudflared.log").read_text()
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", txt)
-        if m:
-            url = m.group(0)
-            break
-    return p, url
+    for attempt in range(8):
+        p, url = _one_tunnel()
+        if url:
+            return p, url
+        time.sleep(min(60, 5 * (attempt + 1)))
+    return subprocess.Popen(["sleep", "5"]), None
 
 
 def main():
@@ -171,7 +182,8 @@ def main():
     time.sleep(4)
     tun, url = start_tunnel()
     print("TUNNEL", url)
-    publish(url, "Run " + os.getenv("GITHUB_RUN_ID", "local"))
+    if url:
+        publish(url, "Run " + os.getenv("GITHUB_RUN_ID", "local"))
     t0 = time.time()
     chain = False
     last_check = 0
@@ -180,10 +192,11 @@ def main():
         if app.poll() is not None:
             print("app exited — restarting")
             app = subprocess.Popen(app.args, cwd=ROOT, env=env)
-        if tun.poll() is not None:
-            print("tunnel exited — restarting")
+        if tun.poll() is not None or not url:
+            print("tunnel down — restarting")
             tun, url = start_tunnel()
-            publish(url, "Tunnel restarted")
+            if url:
+                publish(url, "Tunnel restarted")
         if time.time() - t0 > MAX_RUN_S:
             chain = True
             break
