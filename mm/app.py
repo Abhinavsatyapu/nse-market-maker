@@ -212,6 +212,14 @@ class Desk:
             except Exception as e:
                 log.warning("screener failed (%s)", e)
                 rows = []
+            cap = self.cfg.universe_max_price
+            if cap > 0:   # price cap → re-rank eligible names
+                for x in rows:
+                    if x["close"] and x["close"] > cap:
+                        x["eligible"] = False
+                rows.sort(key=lambda x: (not x["eligible"], -(x["atr_pct"] or 0)))
+                for i, x in enumerate(rows):
+                    x["selected"] = x["eligible"] and i < self.top_n
             for x in rows:
                 x["manual"] = x["name"] in manual
                 if x["manual"]:

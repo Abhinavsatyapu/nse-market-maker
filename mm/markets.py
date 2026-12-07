@@ -95,13 +95,24 @@ US = Market(
         "RBLX", "DKNG", "CVNA", "SNOW", "CRWD", "NET", "PANW", "DDOG", "ZS", "IONQ", "RGTI", "SOUN", "APP",
         "NIO", "SNAP", "PINS", "ROKU", "DELL", "HPE", "MRVL", "ON", "ENPH", "FSLR", "OXY", "SLB", "AAL",
         "UAL", "DAL", "CCL", "NCLH", "WBD", "PARA", "CHWY", "GME", "AMC", "TLRY", "BBAI", "OKLO", "SMR",
-        "VST", "CEG", "CELH", "LULU", "TGT", "LOW"],
-    fallback={"TSLA": (400.0, 16.0), "NVDA": (180.0, 6.0), "AMD": (220.0, 9.0), "PLTR": (180.0, 9.0),
-              "COIN": (280.0, 14.0), "SOFI": (28.0, 1.3), "MARA": (15.0, 1.0), "HOOD": (120.0, 6.5)},
+        "VST", "CEG", "CELH", "LULU", "TGT", "LOW",
+        # liquid $5–$60 names (fit 1,000-share quotes)
+        "BAC", "KMI", "HBAN", "KEY", "RF", "CSX", "KHC", "KVUE", "WBA", "VALE", "ITUB", "BBD", "NU", "GRAB",
+        "PCG", "AES", "CLF", "X", "AGNC", "RIG", "HAL", "DVN", "CNQ", "BTG", "KGC", "GOLD", "SIRI", "LUMN",
+        "JBLU", "PTON", "DNA", "OPEN", "CHPT", "PLUG", "QS", "ACHR", "JOBY", "LYFT", "PATH", "U", "S",
+        "CCJ", "ET", "EPD", "HPQ", "WDC", "STX", "GLW", "UAA", "M", "KSS", "GAP", "AAL", "TEVA", "PFE"],
+    fallback={"SOFI": (28.0, 1.3), "F": (12.0, 0.3), "INTC": (22.0, 0.9), "NIO": (6.0, 0.35), "SNAP": (9.0, 0.4),
+              "AAL": (14.0, 0.5), "MARA": (15.0, 1.0), "RIVN": (14.0, 0.6)},
     min_turnover=300e6, turnover_unit=(1e6, "$ M/day"), min_price=5.0,
-    cfg_defaults={"clip_notional": 10_000.0, "max_gross_notional": 250_000.0, "max_daily_loss": 3_000.0,
-                  "max_symbol_loss": 1_000.0, "fee_bps_per_side": 0.15, "requote_ticks": 5, "vol_spread_mult": 1.0},
+    # Desk preset: 1,000 shares per quote, $0.10 spread target, liquid stocks priced $5–$60
+    cfg_defaults={"clip_shares": 1000, "target_spread": 0.10, "universe_max_price": 60.0,
+                  "clip_notional": 10_000.0, "max_clips": 3, "vol_spread_mult": 0.5, "edge_margin": 1.25,
+                  "skew_spreads_at_max": 2.0, "refill_spreads": 1.0, "widen_at": 0.45, "pull_at": 0.70,
+                  "widen_mult": 2.0, "requote_ticks": 2, "max_symbol_loss": 1_500.0, "max_daily_loss": 7_500.0,
+                  "max_gross_notional": 1_500_000.0, "fee_bps_per_side": 0.15, "max_gap_pct": 4.0},
     preopen_label="PRE-MARKET",
 )
 
 MARKETS = {"NSE": NSE, "US": US}
+
+US.candidates = list(dict.fromkeys(US.candidates))

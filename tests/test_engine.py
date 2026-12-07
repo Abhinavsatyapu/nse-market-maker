@@ -154,3 +154,12 @@ def test_fifo_trade_log_pnl():
     assert abs(b.mtm() - (b.realized + b.unrealized())) < 1e-6
     t = e.trades[0]
     assert t["side"] == "LONG" and t["hold_s"] in (60, 70)
+
+
+def test_fixed_shares_and_target_spread():
+    from mm.markets import US
+    e = Engine(Config(clip_shares=1000, target_spread=0.10, vol_spread_mult=0.0, fee_bps_per_side=0.0), market=US)
+    e.add("F", 12.0, 0.3)
+    b = e.books["F"]
+    e.on_tick("F", 12.0, 11 * 3600)
+    assert b.clip == 1000 and b.ask - b.bid >= 0.10 - 1e-9

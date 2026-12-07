@@ -40,7 +40,10 @@ def rnd_tick(x: float, t: float) -> float:
 
 @dataclass
 class Config:
-    clip_notional: float = 50_000.0     # ₹ per quote
+    clip_notional: float = 50_000.0     # money per quote (used when clip_shares = 0)
+    clip_shares: int = 0                # fixed shares per quote (overrides clip_notional when > 0)
+    target_spread: float = 0.0          # absolute spread floor in price units (e.g. 0.10 = 10 cents); 0 = off
+    universe_max_price: float = 0.0     # screener: skip stocks priced above this (0 = no cap)
     max_clips: int = 6                  # inventory cap, in clips, each side
     gamma_mult: float = 1.0             # A-S risk aversion multiplier
     skew_ticks_at_max: float = 6.0      # floor for γ calibration (ticks of skew at max inventory)
@@ -250,7 +253,8 @@ class Engine:
         b.last = price
         b.prev_close = b.prev_close or price
         b.tick = self.M.tick(price)
-        b.clip = max(1, int(self.cfg_for(b).clip_notional // price))
+        c = self.cfg_for(b)
+        b.clip = int(c.clip_shares) if c.clip_shares > 0 else max(1, int(c.clip_notional // price))
         if not b.sigma_day:
             b.sigma_day = sigma_day or price * 0.02   # unknown ATR → assume 2%/day until screener data exists
 
@@ -271,7 +275,8 @@ class Engine:
             return
         b.overrides = {k: v for k, v in ov.items() if hasattr(self.cfg, k) and v not in (None, "")}
         if b.last and b.inv == 0:
-            b.clip = max(1, int(self.cfg_for(b).clip_notional // b.last))
+            c = self.cfg_for(b)
+            b.clip = int(c.clip_shares) if c.clip_shares > 0 else max(1, int(c.clip_notional // b.last))
 
     def kill(self, why: str):
         """Desk stop: cancel all quotes, flatten every position, disable quoting."""
@@ -577,7 +582,7 @@ class Engine:
         sig2 = b.sigma_day ** 2
         be = 2.0 * s * cfg.fee_bps_per_side / 1e4
         sig_1m = b.sigma_day / math.sqrt(self.M.SESSION / 60)
-        min_spread = max(be * cfg.edge_margin, cfg.vol_spread_mult * sig_1m, tick)
+        min_spread = max(be * cfg.edge_margin, cfg.vol_spread_mult * sig_1m, cfg.target_spread, tick)
         skew_target = max(cfg.skew_ticks_at_max * tick, cfg.skew_spreads_at_max * min_spread)
         gamma0 = skew_target / (cfg.max_clips * sig2)
         g = gamma0 * cfg.gamma_mult
