@@ -79,3 +79,22 @@ def test_stock_override_changes_clip_and_cap():
     b.inv = 2 * b.clip
     e.on_tick("Y.NS", 100.0, 11 * 3600)
     assert b.bid is None and b.ask is not None, "at override cap → only sell side"
+
+
+def test_us_market_full_day_flat_and_sessions():
+    from mm.markets import US
+    e = Engine(Config(clip_notional=10_000, fee_bps_per_side=0.15), market=US)
+    for s, (p, a) in US.fallback.items():
+        e.add(s, p, a)
+    feed = SimFeed({b.sym: (b.last, b.sigma_day) for b in e.books.values()}, seed=5, idx_start=6800.0)
+    feed.tick_fn = US.tick
+    pre_quotes = 0
+    for clk in range(US.PREOPEN - 60, US.CLOSE + 5):
+        for kind, sym, px, _ in feed.step(1.0):
+            (e.on_index(clk, px) if kind == "index" else e.on_tick(sym, px, clk, clk))
+        e.heartbeat(clk, clk)
+        if clk < US.OPEN:
+            pre_quotes += sum(1 for b in e.books.values() if b.bid or b.ask)
+    t = e.totals()
+    assert pre_quotes == 0 and t["fills"] > 20 and t["open_positions"] == 0
+    assert all(b.tick == 0.01 for b in e.books.values())

@@ -1,4 +1,17 @@
-# NSE Market-Making Desk (paper)
+# Market-Making Desk: NSE + US (paper)
+
+One service, two desks: **NSE** at `/` and **US equities** at `/us/` (same strategy,
+market-specific sessions, ticks, charges, currency, universe and data feeds).
+
+| | NSE | US |
+|---|---|---|
+| Session (local) | pre-open 09:00, quote 09:15–15:15, flatten 15:20, close 15:30 IST | pre-market watch 09:00, quote 09:30–15:45, flatten 15:50, close 16:00 ET |
+| Tick | NSE price bands | $0.01 (≥ $1) |
+| Radar index lead | NIFTY / NIFTY futures (Dhan) | S&P 500 futures (ES=F) / SPY (Finnhub) |
+| Live feed | Dhan 20-level depth WebSocket | Finnhub real-time trades WebSocket |
+| Fallback feed | Yahoo 3 s polling | Yahoo 3 s polling |
+| Default sizing | ₹50k clip, ₹15 L gross, ₹25k daily stop | $10k clip, $250k gross, $3k daily stop |
+
 
 Market-making bot + institutional dashboard for Indian stocks, built from the
 "how market makers earn 5 paise a million times a day" reel:

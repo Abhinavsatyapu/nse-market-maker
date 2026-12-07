@@ -24,29 +24,14 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Deque, Dict, List, Optional
 
 # ---------------------------------------------------------------- session clock (seconds since IST midnight)
-PREOPEN = 9 * 3600            # NSE pre-open call auction 09:00–09:08 (+buffer to 09:15)
-OPEN = 9 * 3600 + 15 * 60
-GUARD_END = 9 * 3600 + 20 * 60  # opening guard: wider quotes for the first 5 minutes
-GAP_RELEASE = 9 * 3600 + 30 * 60
-UNWIND = 15 * 3600 + 15 * 60
-FLATTEN = 15 * 3600 + 20 * 60
-CLOSE = 15 * 3600 + 30 * 60
-SESSION = CLOSE - OPEN
+from .markets import NSE, Market, nse_tick  # noqa: F401  (nse_tick re-exported for tests)
+
+PREOPEN, OPEN, GUARD_END, GAP_RELEASE = NSE.PREOPEN, NSE.OPEN, NSE.GUARD_END, NSE.GAP_RELEASE
+UNWIND, FLATTEN, CLOSE, SESSION = NSE.UNWIND, NSE.FLATTEN, NSE.CLOSE, NSE.SESSION
 
 
-def nse_tick(price: float) -> float:
-    """NSE cash / stock-futures tick size by price band."""
-    if price < 250:
-        return 0.01
-    if price <= 1000:
-        return 0.05
-    if price <= 5000:
-        return 0.10
-    if price <= 10000:
-        return 0.50
-    if price <= 20000:
-        return 1.00
-    return 5.00
+def hms_(sec: int) -> str:
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}"
 
 
 def rnd_tick(x: float, t: float) -> float:
@@ -218,8 +203,9 @@ class IndexLead:
 
 class Engine:
     def __init__(self, cfg: Config, on_fill: Callable[[Fill], None] | None = None,
-                 on_event: Callable[[str, str, int], None] | None = None):
+                 on_event: Callable[[str, str, int], None] | None = None, market: Market = NSE):
         self.cfg = cfg
+        self.M = market
         self.books: Dict[str, Book] = {}
         self.index = IndexLead(cfg.vel_window_s)
         self.on_fill = on_fill or (lambda f: None)
@@ -246,7 +232,7 @@ class Engine:
     def _init_price(self, b: Book, price: float, sigma_day: float = 0.0):
         b.last = price
         b.prev_close = b.prev_close or price
-        b.tick = nse_tick(price)
+        b.tick = self.M.tick(price)
         b.clip = max(1, int(self.cfg_for(b).clip_notional // price))
         if not b.sigma_day:
             b.sigma_day = sigma_day or price * 0.02   # unknown ATR → assume 2%/day until screener data exists
@@ -299,7 +285,7 @@ class Engine:
         if not b.last:
             self._init_price(b, (bb + ba) / 2)
         # paper fills from the book: our level is crossed by the opposite side, or swept away
-        if OPEN <= clock < FLATTEN:
+        if self.M.OPEN <= clock < self.M.FLATTEN:
             if b.bid is not None and (ba <= b.bid or bb < b.bid):
                 self._fill(b, +1, b.clip, b.bid, "QUOTE", clock, t)
             if b.ask is not None and (bb >= b.ask or ba > b.ask):
@@ -312,7 +298,7 @@ class Engine:
         b.book_obi = (sb - sa) / (sb + sa) if sb + sa else 0.0
         micro = (bb * aq + ba * bq) / (bq + aq) if bq + aq else (bb + ba) / 2
         self._price_update(b, micro, clock)
-        if clock >= FLATTEN and b.inv != 0:
+        if clock >= self.M.FLATTEN and b.inv != 0:
             self._flatten(b, clock, t)
         self._quote(b, clock)
         b.last_decision_us = (time.perf_counter() - t0) * 1e6
@@ -321,15 +307,15 @@ class Engine:
 
     def _price_update(self, b: Book, px: float, clock: int):
         prev = b.last
-        if PREOPEN <= clock < OPEN:
+        if self.M.PREOPEN <= clock < self.M.OPEN:
             b.preopen_px = px
             if b.prev_close:
                 b.gap_pct = (px / b.prev_close - 1) * 100
-        elif clock >= OPEN and b.preopen_px == 0.0 and b.prev_close:
+        elif clock >= self.M.OPEN and b.preopen_px == 0.0 and b.prev_close:
             b.preopen_px = px
             b.gap_pct = (px / b.prev_close - 1) * 100
         b.last = px
-        b.tick = nse_tick(px)
+        b.tick = self.M.tick(px)
         if prev and px != prev:
             b.signs.append(1 if px > prev else -1)
         self._markouts(b, px, clock)
@@ -395,11 +381,11 @@ class Engine:
         prev = b.last
 
         # 0) pre-open: discover price & gap, no trading
-        if PREOPEN <= clock < OPEN:
+        if self.M.PREOPEN <= clock < self.M.OPEN:
             b.preopen_px = px
             if b.prev_close:
                 b.gap_pct = (px / b.prev_close - 1) * 100
-        elif clock >= OPEN and b.preopen_px == 0.0 and b.prev_close:
+        elif clock >= self.M.OPEN and b.preopen_px == 0.0 and b.prev_close:
             b.preopen_px = px
             b.gap_pct = (px / b.prev_close - 1) * 100
         # markouts: P&L per share of each fill N seconds later (adverse-selection meter)
@@ -414,16 +400,16 @@ class Engine:
                     keep.append((c0, side, fpx, done))
             b.pending = keep
         # 1) paper fills against resting quotes (price trades through our level)
-        if OPEN <= clock < FLATTEN:
+        if self.M.OPEN <= clock < self.M.FLATTEN:
             self._match(b, px, clock, t)
 
         b.last = px
-        b.tick = nse_tick(px)
+        b.tick = self.M.tick(px)
         if prev and px != prev:
             b.signs.append(1 if px > prev else -1)
 
         # 2) zero-overnight rule
-        if clock >= FLATTEN and b.inv != 0:
+        if clock >= self.M.FLATTEN and b.inv != 0:
             self._flatten(b, clock, t)
 
         # 3) requote
@@ -442,10 +428,10 @@ class Engine:
         self.clock = clock
         t = t if t is not None else time.time()
         for b in self.books.values():
-            if clock >= FLATTEN and b.inv != 0:
+            if clock >= self.M.FLATTEN and b.inv != 0:
                 self._flatten(b, clock, t)
             self._quote(b, clock)
-            if OPEN <= clock < UNWIND and b.last and not b.paused and self.enabled:
+            if self.M.OPEN <= clock < self.M.UNWIND and b.last and not b.paused and self.enabled:
                 b.secs += 1
                 if b.bid is not None and b.ask is not None:
                     b.secs_two += 1
@@ -496,7 +482,7 @@ class Engine:
         else:
             b.ask = None
 
-    def _flatten(self, b: Book, clock: int, t: float, why: str = "15:20 hard flatten"):
+    def _flatten(self, b: Book, clock: int, t: float, why: str = "hard flatten"):
         side = -1 if b.inv > 0 else 1
         if b.best_bid and b.best_ask:
             px = b.best_ask if side > 0 else b.best_bid          # cross the spread at the touch
@@ -519,11 +505,11 @@ class Engine:
     def _quote(self, b: Book, clock: int):
         cfg = self.cfg_for(b)
         prev_state = b.state
-        if clock < PREOPEN or clock >= CLOSE:
+        if clock < self.M.PREOPEN or clock >= self.M.CLOSE:
             b.bid = b.ask = None
             b.state = "CLOSED"
             return
-        if clock < OPEN:
+        if clock < self.M.OPEN:
             self._radar(b)
             b.bid = b.ask = None
             b.state = "PRE-OPEN"
@@ -535,10 +521,10 @@ class Engine:
             b.state = "PAUSED"
             return
         tick, s = b.tick, b.last
-        b.tau = max(0.0, (CLOSE - clock) / SESSION)
+        b.tau = max(0.0, (self.M.CLOSE - clock) / self.M.SESSION)
         sig2 = b.sigma_day ** 2
         be = 2.0 * s * cfg.fee_bps_per_side / 1e4
-        sig_1m = b.sigma_day / math.sqrt(SESSION / 60)
+        sig_1m = b.sigma_day / math.sqrt(self.M.SESSION / 60)
         min_spread = max(be * cfg.edge_margin, cfg.vol_spread_mult * sig_1m, tick)
         skew_target = max(cfg.skew_ticks_at_max * tick, cfg.skew_spreads_at_max * min_spread)
         gamma0 = skew_target / (cfg.max_clips * sig2)
@@ -554,7 +540,7 @@ class Engine:
         delta = max(delta, min_spread)
 
         state = "QUOTING"
-        if clock < GUARD_END:
+        if clock < self.M.GUARD_END:
             delta *= cfg.open_guard_mult
             state = "OPEN-GUARD"
         if b.tox > cfg.widen_at:
@@ -583,7 +569,7 @@ class Engine:
         if gross >= cfg.max_gross_notional:
             qb, qa = qb and b.inv < 0, qa and b.inv > 0
             state = "LIMIT"
-        if abs(b.gap_pct) > cfg.max_gap_pct and clock < GAP_RELEASE and b.inv == 0:
+        if abs(b.gap_pct) > cfg.max_gap_pct and clock < self.M.GAP_RELEASE and b.inv == 0:
             qb = qa = False
             state = "GAP-HOLD"
         if b.tox > cfg.pull_at:
@@ -595,7 +581,7 @@ class Engine:
         if b.paused or not self.enabled:
             qb, qa = qb and b.inv < 0, qa and b.inv > 0
             state = "PAUSING"
-        if clock >= UNWIND:
+        if clock >= self.M.UNWIND:
             state = "UNWIND" if b.inv else "FLAT"
             qb = qb and b.inv < 0
             qa = qa and b.inv > 0
@@ -622,9 +608,9 @@ class Engine:
             elif state == "WIDENED" and prev_state == "QUOTING":
                 b.widens += 1
                 self.event("WIDEN", f"{b.sym} radar {b.tox:.2f} → spread ×{cfg.widen_mult}")
-        if clock >= UNWIND and not self._unwind_logged:
+        if clock >= self.M.UNWIND and not self._unwind_logged:
             self._unwind_logged = True
-            self.event("UNWIND", "15:15 unwind mode: quoting only the inventory-reducing side")
+            self.event("UNWIND", f"{hms_(self.M.UNWIND)} unwind mode: quoting only the inventory-reducing side")
 
     # ------------------------------------------------------------ reporting
     def totals(self) -> dict:
@@ -679,6 +665,6 @@ class Engine:
         """Parametric 1-minute 95% VaR of current inventory (independent names, conservative-ish)."""
         var2 = 0.0
         for b in self.books.values():
-            sig_min = b.sigma_day / math.sqrt(SESSION / 60)
+            sig_min = b.sigma_day / math.sqrt(self.M.SESSION / 60)
             var2 += (b.inv * sig_min) ** 2
         return 1.645 * math.sqrt(var2)

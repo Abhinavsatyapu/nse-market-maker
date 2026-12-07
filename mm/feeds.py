@@ -59,8 +59,9 @@ class YahooFeed:
     name = "yahoo"
     latency_note = "Polling, ~2–5 s"
 
-    def __init__(self, symbols: List[str], poll_s: float = 3.0):
+    def __init__(self, symbols: List[str], poll_s: float = 3.0, index_sym: str = INDEX_SYM):
         self.symbols = symbols
+        self.index_sym = index_sym
         self.poll_s = poll_s
         self.last: Dict[str, float] = {}
         self.last_mkt_time: float = 0.0
@@ -70,7 +71,7 @@ class YahooFeed:
         async with httpx.AsyncClient(headers=UA, limits=limits, http2=False) as client:
             while True:
                 t0 = time.time()
-                syms = self.symbols + [INDEX_SYM]
+                syms = self.symbols + [self.index_sym]
                 res = await asyncio.gather(*(yahoo_last(client, s) for s in syms))
                 for s, v in zip(syms, res):
                     if not v:
@@ -80,7 +81,7 @@ class YahooFeed:
                     if self.last.get(s) == px:
                         continue
                     self.last[s] = px
-                    yield ("index" if s == INDEX_SYM else "stock", s, px, time.time())
+                    yield ("index" if s == self.index_sym else "stock", s, px, time.time())
                 await asyncio.sleep(max(0.2, self.poll_s - (time.time() - t0)))
 
 
@@ -89,14 +90,15 @@ class SimFeed:
     name = "sim"
     latency_note = "Simulated"
 
-    def __init__(self, seeds: Dict[str, Tuple[float, float]], speed: float = 1.0, seed: int | None = None, book: bool = False):
+    def __init__(self, seeds: Dict[str, Tuple[float, float]], speed: float = 1.0, seed: int | None = None, book: bool = False, idx_start: float = 26000.0):
         self.book = book
+        self.tick_fn = None
         # seeds: sym -> (price, sigma_day_rupees)
         self.rng = random.Random(seed)
         self.p = {s: v[0] for s, v in seeds.items()}
         self.v = dict(self.p)
         self.sig = {s: v[1] for s, v in seeds.items()}
-        self.idx = 26000.0
+        self.idx = idx_start
         self.speed = speed
         self.inform: Dict[str, dict] = {}
         self.sim_clock: float | None = None
@@ -122,7 +124,7 @@ class SimFeed:
                     del self.inform[s]
             self.v[s] += drift + sig_s * self.rng.gauss(0, 1)
             # trades print around value with bid/ask bounce
-            tick = 0.01 if self.v[s] < 250 else 0.05 if self.v[s] <= 1000 else 0.10
+            tick = self.tick_fn(self.v[s]) if self.tick_fn else (0.01 if self.v[s] < 250 else 0.05 if self.v[s] <= 1000 else 0.10)
             px = round(round((self.v[s] + self.rng.choice([-1, 1]) * tick * self.rng.choice([0.5, 1, 1.5])) / tick) * tick, 2)
             if self.rng.random() < 0.85:
                 if self.book:
@@ -136,7 +138,7 @@ class SimFeed:
                     out.append(("book", s, (bids, asks), time.time()))
                 else:
                     out.append(("stock", s, px, time.time()))
-        self.idx += idx_move + 26000 * 0.009 / math.sqrt(session) * math.sqrt(dt) * self.rng.gauss(0, 1)
+        self.idx += idx_move * self.idx / 26000 + self.idx * 0.009 / math.sqrt(session) * math.sqrt(dt) * self.rng.gauss(0, 1)
         out.append(("index", INDEX_SYM, round(self.idx, 2), time.time()))
         return out
 
@@ -145,3 +147,56 @@ class SimFeed:
             for tk in self.step(1.0):
                 yield tk
             await asyncio.sleep(1.0 / self.speed)
+
+
+class FinnhubFeed:
+    """Real-time US trades over Finnhub's WebSocket (free tier: up to 50 symbols).
+    Event-driven last-trade prints; SPY prints feed the radar's index-speed input."""
+    name = "finnhub-ws"
+    latency_note = "Finnhub real-time trade WebSocket (event-driven)"
+    URL = "wss://ws.finnhub.io"
+
+    def __init__(self, token: str, symbols: List[str], index_proxy: str = "SPY"):
+        self.token = token
+        self.symbols = symbols[:49]
+        self.index_proxy = index_proxy
+        self.status = "init"
+        self.stop = False
+        self.last_mkt_time = 0.0
+        self.msgs = 0
+
+    async def stream(self) -> AsyncIterator[Tick]:
+        import json as _json
+        import websockets
+        backoff = 1.0
+        while not self.stop:
+            try:
+                self.status = "connecting"
+                async with websockets.connect(f"{self.URL}?token={self.token}", ping_interval=20,
+                                              ping_timeout=20, open_timeout=15) as ws:
+                    for sym in self.symbols + [self.index_proxy]:
+                        await ws.send(_json.dumps({"type": "subscribe", "symbol": sym}))
+                    self.status = "connected"
+                    backoff = 1.0
+                    async for raw in ws:
+                        if self.stop:
+                            break
+                        m = _json.loads(raw)
+                        if m.get("type") != "trade":
+                            if m.get("type") == "error":
+                                self.status = "error: " + str(m.get("msg"))[:100]
+                            continue
+                        self.msgs += 1
+                        last = {}
+                        for d in m.get("data", []):
+                            last[d["s"]] = (float(d["p"]), float(d["t"]) / 1000.0)
+                        for sym, (px, t) in last.items():
+                            self.last_mkt_time = max(self.last_mkt_time, t)
+                            yield ("index" if sym == self.index_proxy else "stock", sym, px, t)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.status = f"error: {type(e).__name__}: {str(e)[:100]}"
+                log.warning("finnhub feed error: %s — reconnecting in %.0fs", e, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
