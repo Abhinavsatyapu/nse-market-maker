@@ -93,6 +93,25 @@ jobs:
           path: state.tar.enc
           retention-days: 14
           overwrite: true
+      - name: Export ML data (encrypted, permanent, branch ml-data)
+        if: steps.run.outputs.ran == 'true'
+        continue-on-error: true
+        run: |
+          python scripts/export_data.py state/mm.db /tmp/export --days 2
+          [ -d /tmp/export ] || exit 0
+          git fetch -q origin ml-data || true
+          if git rev-parse -q --verify origin/ml-data >/dev/null; then
+            git worktree add -q /tmp/mld origin/ml-data && git -C /tmp/mld checkout -q -B ml-data
+          else
+            git worktree add -q --orphan -b ml-data /tmp/mld 2>/dev/null || { git worktree add -q /tmp/mld && git -C /tmp/mld checkout -q --orphan ml-data && git -C /tmp/mld rm -rq . ; }
+          fi
+          for dir in /tmp/export/*/; do
+            day=$(basename "$dir")
+            tar -czf - -C /tmp/export "$day" | openssl enc -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -out "/tmp/mld/$day.tar.enc"
+          done
+          cp scripts/decrypt_data.sh /tmp/mld/ 2>/dev/null || true
+          cd /tmp/mld && git add -A && git commit -qm "ML data $(date -u +%F)" && git push -q origin ml-data || echo "nothing new"
+
       - name: Chain next run
         if: steps.run.outputs.chain == 'true'
         run: gh workflow run run-desk.yml -f prev_run=${{ github.run_id }}

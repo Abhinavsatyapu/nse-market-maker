@@ -65,6 +65,13 @@ GitHub Pages (`docs/index.html` → stable link), hands encrypted state to the n
 6-hour job limit, and goes offline between sessions. Repo secrets: `CONTROL_PIN`, `STATE_KEY`
 (random string), optional `FINNHUB_TOKEN`, `DHAN_CLIENT_ID`, `DHAN_ACCESS_TOKEN`.
 
+## ML dataset
+Every session the workflow exports daily, encrypted archives to the **`ml-data`** branch
+(permanent, unlike Actions artifacts). Per trading day: `fills.csv.gz` (every paper trade),
+`decisions.csv.gz` (5-second feature snapshots per stock: price, my quotes, inventory, toxicity,
+order-flow imbalance, index velocity, skew, spread, state, running P&L), `events.csv.gz`, `summary.json`.
+Decrypt: `git clone -b ml-data <repo> && cd nse-market-maker && STATE_KEY=<key> sh decrypt_data.sh`.
+
 ## Deploy free, always-on (Northflank Sandbox)
 1. northflank.com → sign up with GitHub (free Sandbox plan) → **Create project** (region closest to India).
 2. **Create service → Combined service** → repo `Abhinavsatyapu/nse-market-maker`, branch `main`,

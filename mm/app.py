@@ -409,7 +409,7 @@ class Desk:
                 continue
             self.store.put(decisions, {"day": self.day, "ts": time.time(), "clock": clk, "sym": b.sym, "last": b.last,
                                        "bid": b.bid, "ask": b.ask, "inv_clips": b.inv / b.clip, "tox": b.tox,
-                                       "flow_imb": b.flow_imb, "idx_z": b.idx_z, "skew": b.r - b.last,
+                                       "flow_imb": b.flow_imb, "idx_z": b.idx_z, "skew": (b.r - b.last) if b.r else 0.0,
                                        "delta": b.delta, "state": b.state, "net": b.mtm()})
 
     def close_day(self, partial: bool = False):
