@@ -104,14 +104,13 @@ def publish(url: str | None, note: str):
                     f"<a class='card' href='us/'>🇺🇸 US Stocks</a><p style='color:#7d8aa5'>"
                     f"{'Live since ' + now if url else 'Offline between sessions · updated ' + now}</p>")
             html = _page(title, "", body)
-        elif url:
-            html = _page(title, f'<meta http-equiv="refresh" content="0; url={url}{path}">',
-                         f"<h2>{title}</h2><p>Opening the live desk… <a href='{url}{path}'>tap here</a> if it doesn't open.</p>")
         else:
-            html = _page(title, '<meta http-equiv="refresh" content="120">',
-                         f"<h2>{title}</h2><p>Offline between sessions. {note}</p><p style='color:#7d8aa5'>Updated {now}. "
-                         "Starts automatically ~40 min before the session (NSE 09:00 IST · US 09:00 ET), Mon–Fri. "
-                         "This page refreshes every 2 minutes.</p>")
+            # Look up the live address at open time (fresh, never cached), so a run hand-off can't leave a stale link.
+            js = ("<script>fetch('" + ("../" if sub else "") + "live.json?t='+Date.now(),{cache:'no-store'}).then(r=>r.json())"
+                  ".then(j=>{if(j.url){location.replace(j.url+'" + path + "');}else{document.getElementById('st').textContent="
+                  "'Offline between sessions. Starts automatically ~40 min before the session (NSE 09:00 IST · US 09:00 ET), Mon–Fri. This page retries every minute.';setTimeout(()=>location.reload(),60000)}})"
+                  ".catch(()=>setTimeout(()=>location.reload(),5000))</script>")
+            html = _page(title, "", f"<h2>{title}</h2><p id='st'>Opening the live desk…</p>{js}")
         (d / "index.html").write_text(html)
     (DOCS / "live.json").write_text(json.dumps({"url": url, "updated": now, "note": note}))
     for _ in range(4):
