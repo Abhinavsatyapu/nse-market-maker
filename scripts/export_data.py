@@ -1,6 +1,7 @@
 """
 Export the desk's SQLite data into daily ML-ready CSV files (one folder per trading day).
 
+  data/<day>/trades.csv      every closed round trip: entry/exit time+price, qty, hold, gross, fees, net P&L
   data/<day>/fills.csv       every paper fill: time, stock, side, qty, price, mid, edge, fee, inventory after
   data/<day>/decisions.csv   feature snapshot every 5 s per stock: price, my bid/ask, inventory, toxicity,
                              order-flow imbalance, index velocity z, skew, spread, state, running P&L
@@ -32,8 +33,11 @@ def main():
     for day in days:
         d = out / day
         d.mkdir(parents=True, exist_ok=True)
-        for table, name in (("mm_fills", "fills"), ("mm_decisions", "decisions"), ("mm_events", "events")):
-            rows = con.execute(f"SELECT * FROM {table} WHERE day = ? ORDER BY id", (day,)).fetchall()
+        for table, name in (("mm_fills", "fills"), ("mm_trades", "trades"), ("mm_decisions", "decisions"), ("mm_events", "events")):
+            try:
+                rows = con.execute(f"SELECT * FROM {table} WHERE day = ? ORDER BY id", (day,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
             with gzip.open(d / f"{name}.csv.gz", "wt", newline="") as f:
                 w = csv.writer(f)
                 if rows:

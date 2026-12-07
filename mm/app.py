@@ -36,10 +36,10 @@ from . import clock as ck
 from .dhan import DhanDepthFeed, ScripMaster
 from .engine import CLOSE, OPEN, PREOPEN, Config, Engine
 from .feeds import SimFeed, UA, YahooFeed, yahoo_daily
-from .store import Store, days, decisions, events as ev_table, fills as fill_table
+from .store import Store, days, decisions, events as ev_table, fills as fill_table, trades as trade_table
 from .universe import atr_pct, fallback_universe, screen
 from .markets import MARKETS, NSE, US, Market
-from .feeds import FinnhubFeed
+from .feeds import AlphaVantageBookFeed, FinnhubFeed, av_bidask
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("app")
@@ -80,6 +80,7 @@ class Desk:
             "cfg": s.get("cfg", {}),
             "overrides": s.get("overrides", {}),
             "finnhub_token": s.get("finnhub_token") or os.getenv("FINNHUB_TOKEN", ""),
+            "av_key": s.get("av_key") or os.getenv("ALPHAVANTAGE_API_KEY", ""),
         }
         self._apply_cfg()
         self.universe: list = []
@@ -111,6 +112,7 @@ class Desk:
     def _new_engine(self):
         e = Engine(self.cfg, on_fill=self._on_fill, on_event=self._on_event, market=self.M)
         e.on_kill = self._on_kill
+        e.on_trade = lambda tr: self.store.put(trade_table, {"day": self.day, "trade_id": tr["id"], **{k: v for k, v in tr.items() if k != "id"}})
         return e
 
     def _on_kill(self, why):
@@ -158,13 +160,13 @@ class Desk:
     # ------------------------------------------------------------------ handoff state (GitHub Actions chaining)
     BOOK_FIELDS = ["inv", "cash", "fees", "edge", "fills", "round_trips", "pulls", "widens", "max_abs_inv",
                    "prev_close", "preopen_px", "gap_pct", "last", "sigma_day", "clip", "loss_hit", "quote_msgs",
-                   "secs", "secs_two", "last_buy", "last_sell"]
+                   "secs", "secs_two", "last_buy", "last_sell", "lots", "realized", "trades_n", "wins"]
 
     def dump_state(self) -> dict:
         e = self.engine
         return {"day": self.day, "universe": self.universe, "notional": e.notional, "killed": e.killed,
                 "desk_hist": list(e.desk_hist), "fill_log": list(e.fill_log), "events": list(e.events),
-                "unwind_logged": e._unwind_logged,
+                "unwind_logged": e._unwind_logged, "trades": list(e.trades), "trade_id": e._trade_id,
                 "books": {sym: {**{k: getattr(b, k) for k in self.BOOK_FIELDS}, "hist": list(b.hist),
                                 "markouts": b.markouts} for sym, b in e.books.items()}}
 
@@ -190,6 +192,8 @@ class Desk:
         e.fill_log.extend(st.get("fill_log", []))
         e.events.extend(st.get("events", []))
         e._unwind_logged = st.get("unwind_logged", False)
+        e.trades.extend(st.get("trades", []))
+        e._trade_id = st.get("trade_id", 0)
         self.apply_flags()
         if e.killed:
             e.enabled = False
@@ -244,6 +248,13 @@ class Desk:
     async def make_feed(self):
         syms = list(self.engine.books.keys())
         if self.M.code == "US":
+            avk = self.settings.get("av_key")
+            if avk and FEED_MODE in ("auto", "alphavantage"):
+                async with httpx.AsyncClient(headers=UA) as c:
+                    probe, err = await av_bidask(c, avk, [s for s in syms[:5]] + ["SPY"])
+                if probe:
+                    return AlphaVantageBookFeed(avk, syms)
+                self.engine.event("INFO", f"Alpha Vantage live order book unavailable ({err}) → using trade/price feed")
             tok = self.settings.get("finnhub_token")
             if tok and FEED_MODE in ("auto", "finnhub"):
                 return FinnhubFeed(tok, syms)
@@ -467,13 +478,13 @@ class Desk:
             "last_tick_age_s": round(time.time() - self.last_tick_ts, 1) if self.last_tick_ts and FEED_MODE != "sim" else None,
             "uptime_s": int(time.time() - self.started), "store": self.store.kind,
             "totals": e.totals(), "books": books,
-            "fills": list(e.fill_log)[:60], "events": list(e.events)[:100],
+            "fills": list(e.fill_log)[:80], "trades": list(e.trades)[:150], "events": list(e.events)[:100],
             "universe": self.universe, "config": self.cfg.to_dict(), "desk_hist": list(e.desk_hist),
             "controls": {
                 "auto_screen": self.settings["auto_screen"], "symbols": self.settings["symbols"],
                 "running": self.settings["running"], "paused": self.settings["paused"],
                 "dhan_connected": self.dhan_ready(), "dhan_client_id": (cid[:3] + "•••") if cid else "",
-                "dhan_token_set_at": self.settings["dhan_token_set_at"], "finnhub_connected": bool(self.settings.get("finnhub_token")), "pin_required": bool(os.getenv("CONTROL_PIN")),
+                "dhan_token_set_at": self.settings["dhan_token_set_at"], "finnhub_connected": bool(self.settings.get("finnhub_token")), "av_connected": bool(self.settings.get("av_key")), "pin_required": bool(os.getenv("CONTROL_PIN")),
                 "top_n": self.top_n, "max_symbols": MAX_SYMBOLS,
                 "cfg_overrides": self.settings.get("cfg", {}), "stock_overrides": self.settings.get("overrides", {}),
             },
@@ -679,6 +690,17 @@ async def api_control(request: Request):
         desk.save("dhan_client_id", "dhan_token", "dhan_token_set_at")
         desk.reload.set()
         msg = "Dhan credentials saved: switching to the 20-level order-book feed"
+    elif act == "alphavantage":
+        tok = body.get("token", "").strip()
+        if not tok:
+            return JSONResponse({"ok": False, "error": "Key is empty"}, status_code=400)
+        async with httpx.AsyncClient(headers=UA) as c:
+            probe, err = await av_bidask(c, tok, ["SPY", "AAPL"])
+        s["av_key"] = tok
+        desk.save("av_key")
+        desk.reload.set()
+        msg = ("Alpha Vantage key saved: live bid/ask book for every ticker" if probe else
+               f"Key saved, but live bid/ask isn't available on it ({err}). Desk keeps using the price feed.")
     elif act == "finnhub":
         tok = body.get("token", "").strip()
         if not tok:

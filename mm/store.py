@@ -36,6 +36,13 @@ decisions = Table("mm_decisions", md,  # sampled feature snapshots for ML
 days = Table("mm_days", md,
              Column("day", String(10), primary_key=True), Column("summary", Text))
 
+trades = Table("mm_trades", md,
+               Column("id", Integer, primary_key=True, autoincrement=True),
+               Column("day", String(16), index=True), Column("trade_id", Integer), Column("sym", String(32), index=True),
+               Column("side", String(6)), Column("qty", Integer), Column("entry_px", Float), Column("entry_clock", Integer),
+               Column("exit_px", Float), Column("exit_clock", Integer), Column("hold_s", Integer), Column("gross", Float),
+               Column("fees", Float), Column("net", Float), Column("ret_bps", Float), Column("exit_reason", String(16)))
+
 settings = Table("mm_settings", md,
                  Column("key", String(64), primary_key=True), Column("value", Text))
 

@@ -125,6 +125,17 @@ def publish(url: str | None, note: str):
         time.sleep(3)
 
 
+def code_changed() -> bool:
+    """True if main has new commits that touch anything other than docs/ (the bot's own page updates)."""
+    try:
+        subprocess.run(["git", "fetch", "-q", "origin", "main"], cwd=ROOT, timeout=60)
+        out = subprocess.run(["git", "diff", "--name-only", "HEAD", "origin/main", "--", ".", ":!docs"],
+                             cwd=ROOT, capture_output=True, text=True, timeout=30).stdout.strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
 def start_tunnel():
     log = open(STATE / "cloudflared.log", "w+")
     if os.getenv("NO_TUNNEL") == "1":
@@ -179,6 +190,10 @@ def main():
             break
         if time.time() - last_check > 60:
             last_check = time.time()
+            if int(time.time() - t0) % 180 < 61 and code_changed():
+                print("new code on main — handing off to a fresh run")
+                chain = True
+                break
             active, nxt = window_state(datetime.now(ZoneInfo("UTC")))
             if not active and (nxt is None or nxt > LEAD_S):
                 break

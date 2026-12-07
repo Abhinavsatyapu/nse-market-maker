@@ -138,3 +138,19 @@ def test_handoff_state_roundtrip(tmp_path, monkeypatch):
     assert (b2.inv, b2.cash, b2.fills, b2.edge) == (25, -10_000.0, 7, 12.5)
     snap["day"] = "US-1999-01-01"
     assert not Desk(US, st).load_state(snap)
+
+
+def test_fifo_trade_log_pnl():
+    e = Engine(Config(fee_bps_per_side=0.0))
+    e.add("Z.NS", 100.0, 2.0)
+    b = e.books["Z.NS"]
+    e._fill(b, +1, 100, 100.00, "QUOTE", 36000, 0)      # buy 100 @100
+    e._fill(b, +1, 100, 99.00, "QUOTE", 36010, 0)       # buy 100 @99
+    e._fill(b, -1, 150, 101.00, "QUOTE", 36070, 0)      # sell 150 @101 → closes 100@100 (+100) and 50@99 (+100)
+    assert [t["net"] for t in e.trades] == [100.0, 100.0] and b.inv == 50
+    assert abs(b.realized - 200.0) < 1e-9 and abs(b.avg_px() - 99.0) < 1e-9
+    b.last = 98.0
+    assert abs(b.unrealized() - (-50.0)) < 1e-9
+    assert abs(b.mtm() - (b.realized + b.unrealized())) < 1e-6
+    t = e.trades[0]
+    assert t["side"] == "LONG" and t["hold_s"] in (60, 70)

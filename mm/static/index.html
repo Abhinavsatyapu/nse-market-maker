@@ -36,7 +36,7 @@ tbody tr:hover{background:#121b2c}tr.sel{background:#14213a}tbody tr{cursor:poin
 .scroll{max-height:300px;overflow:auto}
 .meter{height:8px;background:var(--p2);border-radius:4px;overflow:hidden;margin:4px 0 8px}.meter div{height:100%}
 .kv{display:grid;grid-template-columns:1fr auto;gap:4px 10px}.kv div:nth-child(odd){color:var(--mu)}
-canvas{width:100%;display:block}
+canvas{width:100%;display:block;max-height:260px}
 .heat{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
 .cell{border-radius:6px;padding:6px;border:1px solid var(--ln);cursor:pointer}.cell b{display:block;font-size:11px}.cell span{font-size:10.5px}
 .log div{padding:3px 0;border-bottom:1px solid #151d2b;font-size:11.5px}
@@ -50,6 +50,7 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
 .toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#14213a;border:1px solid #29406b;padding:9px 14px;border-radius:8px;z-index:20;display:none}
 .dl td{padding:3px 6px}.dl .me td{background:#1d2c4d;font-weight:700}
 .tabs{display:inline-flex;gap:4px}.tab{color:var(--mu);text-decoration:none;border:1px solid var(--ln);border-radius:6px;padding:4px 10px;font-weight:600}.tab.on{color:#fff;background:#1d4ed8;border-color:#2b5ce6}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:flex-start;justify-content:center;z-index:30;overflow:auto;padding:40px 12px}.modal .box{background:var(--p);border:1px solid var(--ln);border-radius:12px;padding:18px;max-width:760px;width:100%}
 .formula{border:1px dashed var(--ln);border-radius:6px;padding:6px 8px;margin-bottom:8px;font-size:11.5px;color:#c9d3e6}
 </style>
 </head>
@@ -65,6 +66,12 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
   <button class="btn kill" id="bKill">KILL</button>
 </div>
 <div class="toast" id="toast"></div>
+<div class="modal" id="startModal"><div class="box">
+  <h3 style="margin:0 0 4px">Start the bot: set today's parameters</h3>
+  <div class="note" style="margin-bottom:10px">These apply live to every stock until you change them. Stocks come from <b>Bot controls</b> (your picks, plus the screener if it's ticked). Paper trading only.</div>
+  <div class="pf" id="pfStart"></div>
+  <div style="display:flex;gap:8px;margin-top:14px"><button class="btn go" id="bGo">▶ Start with these parameters</button><button class="btn" id="bCancelStart">Cancel</button></div>
+</div></div>
 
 <div class="wrap">
   <div class="pn s12"><div class="banner" id="killBanner"></div><div class="kp" id="kpis"></div></div>
@@ -94,6 +101,9 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
         <div class="kv m" id="fhKv" style="margin-bottom:8px"></div>
         <input class="in" id="fTok" placeholder="Paste Finnhub API key" type="password" style="margin-bottom:6px">
         <button class="btn go" id="bFh">Connect Finnhub</button>
+        <input class="in" id="avTok" placeholder="Alpha Vantage key (real-time bid/ask = live book)" type="password" style="margin:10px 0 6px">
+        <button class="btn go" id="bAv">Connect live order book</button>
+        <div class="note">Live bid/ask for every US ticker needs an Alpha Vantage plan that includes "Realtime US Market Data".</div>
         <div class="note">finnhub.io → Dashboard → API key (the free plan includes real-time US trades for up to 50 symbols). Without it the desk runs on Yahoo prices polled every 3 s.</div>
         </div>
       </div>
@@ -120,9 +130,15 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
   <div class="pn s12">
     <h3>Quote monitor <span style="text-transform:none" class="mu">Tap a row to drill down</span></h3>
     <div class="scroll" style="max-height:560px;overflow:auto"><table class="m" id="qm"><thead><tr>
-      <th>Symbol</th><th>Last</th><th>Gap %</th><th>Tick</th><th>Clip</th><th>My bid</th><th>My ask</th><th>Spread</th><th>B/E</th><th>Inv (clips)</th><th>Skew <span class="cur">₹</span></th><th>Toxicity</th><th>State</th><th>Fills</th><th>Edge</th><th>Fees</th><th>Net</th><th>MO 5s</th><th>MO 60s</th><th>Uptime</th><th>OTR</th><th>Decision µs</th><th>Control</th>
+      <th>Symbol</th><th>Mkt bid × size</th><th>Mkt ask × size</th><th>Last</th><th>Gap %</th><th>Tick</th><th>Clip</th><th>My bid</th><th>My ask</th><th>Spread</th><th>B/E</th><th>Inv (clips)</th><th>Skew <span class="cur">₹</span></th><th>Toxicity</th><th>State</th><th>Fills</th><th>Edge</th><th>Fees</th><th>Net</th><th>MO 5s</th><th>MO 60s</th><th>Uptime</th><th>OTR</th><th>Decision µs</th><th>Control</th>
     </tr></thead><tbody></tbody></table></div>
   </div>
+
+  <div class="pn s12"><h3>Trade log: closed round trips <span class="m" id="tlSum" style="text-transform:none"></span></h3>
+    <div class="scroll" style="max-height:420px"><table class="m" id="tl2"><thead><tr><th>#</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry time</th><th>Entry</th><th>Exit time</th><th>Exit</th><th>Held</th><th>Gross</th><th>Fees</th><th>Net P&amp;L</th><th>Return</th><th>Closed by</th></tr></thead><tbody></tbody></table></div>
+    <div class="note">Each row is one completed trade, matched first-in-first-out: bought at the bid and later sold at the ask, or the reverse. Net P&amp;L is after charges.</div></div>
+  <div class="pn s12"><h3>Open positions <span class="m" id="opSum" style="text-transform:none"></span></h3>
+    <div class="scroll" style="max-height:300px"><table class="m" id="opT"><thead><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Avg entry</th><th>Last</th><th>Unrealized P&amp;L</th><th>Realized today</th><th>Trades</th><th>Win rate</th><th>Notional</th></tr></thead><tbody></tbody></table></div></div>
 
   <div class="pn s4"><h3>Live order book (20 levels) · <span id="dlSym" style="text-transform:none"></span> <span id="obi" class="m" style="text-transform:none"></span></h3><div class="scroll" style="max-height:430px"><table class="m dl" id="dl"><tbody></tbody></table></div><div class="note" id="dlNote"></div></div>
   <div class="pn s4"><h3>Inventory heat map</h3><div class="heat" id="heat"></div>
@@ -144,7 +160,7 @@ input.in{background:#0b1019;color:var(--tx);border:1px solid var(--ln);border-ra
 
   <div class="pn s4"><h3>P&amp;L by hour</h3><canvas id="cHr" height="170"></canvas></div>
   <div class="pn s4"><h3>P&amp;L by stock (net, after charges)</h3><canvas id="cSt" height="170"></canvas></div>
-  <div class="pn s6"><h3>Fills blotter <a href="api/fills.csv" style="color:var(--b);text-transform:none">Export CSV ↓</a></h3><div class="scroll"><table class="m" id="fb"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th><th>Edge <span class="cur">₹</span></th><th>Fee <span class="cur">₹</span></th><th>Inv after</th><th>Type</th></tr></thead><tbody></tbody></table></div></div>
+  <div class="pn s6"><h3>Fills blotter <a href="api/fills.csv" style="color:var(--b);text-transform:none">Export CSV ↓</a></h3><div class="scroll"><table class="m" id="fb"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th><th>Edge <span class="cur">₹</span></th><th>Fee <span class="cur">₹</span></th><th>Inv after</th><th>Realized P&amp;L</th><th>Type</th></tr></thead><tbody></tbody></table></div></div>
   <div class="pn s6"><h3>Risk &amp; control log</h3><div class="scroll log m" id="ev"></div></div>
 
   <div class="pn s8"><h3>Morning volatility screener <span style="text-transform:none" class="mu">ATR%(14) on liquid F&amp;O names, top N selected</span></h3>
@@ -199,6 +215,9 @@ function render(){
     kpi('Fills · round trips',t.fills.toLocaleString(LOC)+' · '+t.round_trips)+
     kpi('Turnover',rs(t.volume),'', t.volume?('net '+f2(t.net/t.volume*1e4,2)+' bps'):'')+
     kpi('Two-sided now',t.two_sided+'/'+t.n,'', t.pulls+' cancels · '+t.widens+' widens')+
+    kpi('Realized P&L',rs(t.realized),cls(t.realized),t.trades+' closed trades')+
+    kpi('Unrealized P&L',rs(t.unrealized),cls(t.unrealized),'open positions')+
+    kpi('Win rate',t.trades?(100*t.wins/t.trades).toFixed(1)+'%':'—','',t.wins+' / '+t.trades+' trades')+
     kpi('Max drawdown',rs(-t.max_drawdown),t.max_drawdown>0?'neg':'')+
     kpi('Quote uptime',t.uptime==null?'—':(t.uptime*100).toFixed(1)+'%','','share of session two-sided')+
     kpi('Order-to-trade',t.otr==null?'—':f2(t.otr,1)+' : 1','',t.quote_msgs.toLocaleString(LOC)+' quote msgs')+
@@ -215,7 +234,7 @@ function render(){
   // quote monitor
   if(!sel && S.books.length) sel=S.books[0].sym;
   $('qm').querySelector('tbody').innerHTML=S.books.map(b=>`<tr data-s="${b.sym}" class="${b.sym===sel?'sel':''}">
-    <td><b>${b.sym.replace('.NS','')}</b></td><td>${f2(b.last)}</td><td class="${Math.abs(b.gap_pct)>S.config.max_gap_pct?'neg':''}">${f2(b.gap_pct,2)}</td><td>${f2(b.tick)}</td><td>${b.clip.toLocaleString(LOC)}</td>
+    <td><b>${b.sym.replace('.NS','')}</b></td><td class="pos">${b.best_bid?f2(b.best_bid)+(b.bid_sz?' × '+b.bid_sz.toLocaleString(LOC):''):'—'}</td><td class="neg">${b.best_ask?f2(b.best_ask)+(b.ask_sz?' × '+b.ask_sz.toLocaleString(LOC):''):'—'}</td><td>${f2(b.last)}</td><td class="${Math.abs(b.gap_pct)>S.config.max_gap_pct?'neg':''}">${f2(b.gap_pct,2)}</td><td>${f2(b.tick)}</td><td>${b.clip.toLocaleString(LOC)}</td>
     <td class="pos">${b.bid!=null?f2(b.bid):'—'}</td><td class="neg">${b.ask!=null?f2(b.ask):'—'}</td>
     <td>${b.bid!=null&&b.ask!=null?Math.round((b.ask-b.bid)/b.tick)+'t':'—'}</td><td>${f2(b.be_ticks,1)}t</td>
     <td class="${cls(b.inv)}">${f2(b.inv_clips,1)}</td><td>${f2(b.skew,2)}</td>
@@ -233,18 +252,19 @@ function render(){
     $('rd').innerHTML=[['Toxicity',`<b class="${b.tox>S.config.pull_at?'neg':b.tox>S.config.widen_at?'amb':'pos'}">${f2(b.tox,2)}</b>`],['Trade-flow imbalance',f2(b.flow_imb,2)],[IDX+' velocity z',f2(b.idx_z,2)],['Danger side',b.tox>S.config.widen_at?(b.tox_side>0?'buyers → my ASK':'sellers → my BID'):'none'],['Widen ≥ / cancel ≥',f2(S.config.widen_at,2)+' / '+f2(S.config.pull_at,2)],['Cancels · widens',b.pulls+' · '+b.widens]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('');
   }
   // fills
-  $('fb').querySelector('tbody').innerHTML=S.fills.map(f=>`<tr><td>${hms(f.clock)}</td><td>${f.sym.replace('.NS','')}</td><td class="${f.side>0?'pos':'neg'}">${f.side>0?'BUY':'SELL'}</td><td>${f.qty.toLocaleString(LOC)}</td><td>${f2(f.px)}</td><td class="${cls(f.edge)}">${f2(f.edge)}</td><td>${f2(f.fee)}</td><td>${f.inv_after.toLocaleString(LOC)}</td><td>${f.reason}</td></tr>`).join('');
+  $('fb').querySelector('tbody').innerHTML=S.fills.map(f=>`<tr><td>${hms(f.clock)}</td><td>${f.sym.replace('.NS','')}</td><td class="${f.side>0?'pos':'neg'}">${f.side>0?'BUY':'SELL'}</td><td>${f.qty.toLocaleString(LOC)}</td><td>${f2(f.px)}</td><td class="${cls(f.edge)}">${f2(f.edge)}</td><td>${f2(f.fee)}</td><td>${f.inv_after.toLocaleString(LOC)}</td><td class="${cls(f.realized)}">${f.realized==null?'—':rs(f.realized)}</td><td>${f.reason}</td></tr>`).join('');
   const lc={CANCEL:'neg',WIDEN:'amb',UNWIND:'',GAP:'neg',LIMIT:'neg',INFO:'mu'};
   $('ev').innerHTML=S.events.map(e=>`<div><span class="mu">${hms(e.clock)}</span> <span class="tg ${e.lvl==='CANCEL'?'PULLED':e.lvl==='WIDEN'?'WIDENED':e.lvl==='UNWIND'?'UNWIND':'FLAT'}">${e.lvl}</span> ${e.msg}</div>`).join('');
   $('scr').querySelector('tbody').innerHTML=(S.universe||[]).map(x=>`<tr><td><b>${x.name}</b></td><td>${f2(x.close)}</td><td>${f2(x.atr)}</td><td class="amb">${f2(x.atr_pct,2)}</td><td>${x.turnover_cr==null?'—':f2(x.turnover_cr,0)}</td><td>${x.eligible?'✓':'—'}</td><td>${x.selected?'<span class="pos">● trading</span>':''}</td></tr>`).join('');
   renderParams(b);
-  renderCtl(); renderDepth(b);
+  renderCtl(); renderDepth(b); renderTrades();
   drawPnl(); drawMo(t.markout_ticks); drawPx(); drawHr(); drawSt();
 }
+const PHELP={"clip_notional": "Money per quote. Each bid/ask is for this much stock. Bigger = more P&L per fill and more risk.", "max_clips": "Most clips the bot may hold long or short per stock. At the cap it only quotes the side that reduces inventory.", "vol_spread_mult": "Spread floor = this \u00d7 1-minute volatility. Higher = fewer fills but more profit per fill and less adverse selection.", "edge_margin": "Spread floor = this \u00d7 the charges break-even. 1.25 means every round trip must earn 25% more than fees.", "skew_spreads_at_max": "Avellaneda\u2013Stoikov risk aversion (\u03b3). How many spreads the quotes shift down when at max long (up when short). Higher = dumps inventory faster.", "widen_at": "Toxic-flow radar score (0\u20131) above which the spread is widened.", "pull_at": "Radar score above which the bot cancels the quote on the side about to be run over.", "widen_mult": "How much wider the spread gets when the radar is in the widen zone.", "refill_spreads": "After a fill, the next quote on the same side must be at least this many spreads away. Stops chasing a trend.", "max_symbol_loss": "If one stock loses more than this today, it is flattened and paused for the rest of the day.", "max_daily_loss": "Desk stop: if total net P&L falls below \u2212this, everything is flattened and the bot stops.", "max_gross_notional": "Cap on total inventory value across all stocks. When hit, only inventory-reducing quotes.", "fee_bps_per_side": "Estimated charges per side in basis points (1 bp = 0.01%). Used for net P&L and the break-even spread.", "max_gap_pct": "If a stock opens more than this % away from yesterday close, it is not quoted until 15 min after the open.", "open_guard_mult": "Spread multiplier for the first 5 minutes after the open (volatile, wide markets)."};
 const PKEYS=[['clip_notional','Quote size per clip'],['max_clips','Max inventory (clips)'],['vol_spread_mult','Spread ≥ × 1-min σ'],['edge_margin','Spread ≥ × charge break-even'],['skew_spreads_at_max','Skew at max inv (spreads)'],['widen_at','Radar widen ≥'],['pull_at','Radar cancel ≥'],['widen_mult','Widen multiplier'],['refill_spreads','Refill distance (spreads)'],['max_symbol_loss','Stock loss limit'],['fee_bps_per_side','Charges bps / side']];
 const DKEYS=PKEYS.concat([['max_daily_loss','Desk daily loss limit'],['max_gross_notional','Desk gross limit'],['max_gap_pct','Gap filter %'],['open_guard_mult','Opening widen ×']]);
 let pfBuilt=false, pfSymFor=null;
-function renderParams(b){ if(!pfBuilt){ $('pfDesk').innerHTML=DKEYS.map(([k,l])=>`<div><label>${l}</label><input class="in m" data-pd="${k}"></div>`).join('');
+function renderParams(b){ if(!pfBuilt){ $('pfDesk').innerHTML=DKEYS.map(([k,l])=>`<div><label>${l}</label><input class="in m" data-pd="${k}"><div class="note" style="margin-top:3px">${PHELP[k]||''}</div></div>`).join('');
     $('pfSym2').innerHTML=PKEYS.map(([k,l])=>`<div><label>${l}</label><input class="in m" data-ps="${k}" placeholder="default"></div>`).join(''); pfBuilt=true;
     document.querySelectorAll('[data-pd]').forEach(i=>i.value=S.config[i.dataset.pd]); }
   if(b && pfSymFor!==b.sym){ pfSymFor=b.sym; $('pfSym').textContent=b.sym.replace('.NS',''); const o=(S.controls.stock_overrides||{})[b.sym.replace('.NS','')]||{};
@@ -260,9 +280,17 @@ function drawHr(){const H=S.desk_hist||[];const hrs=[];for(let h=Math.floor(T.op
   const at=t=>{let v=0;for(const r of H){if(r[0]<=t)v=r[1];else break}return v};
   const vals=hrs.map(h=>{const a=Math.max(h*3600,T.open),b=Math.min((h+1)*3600,T.close);if(S.clock<a)return 0;return at(Math.min(b,S.clock))-at(a)});bars($('cHr'),lab,vals)}
 function drawSt(){const bs=[...S.books].sort((a,b)=>b.net-a.net);bars($('cSt'),bs.map(b=>b.sym.replace('.NS','').slice(0,8)),bs.map(b=>b.net))}
+function tm(c){return c==null?'—':hms(c)}
+function dur(s){s=Math.max(0,s|0);return s<60?s+'s':s<3600?Math.floor(s/60)+'m '+(s%60)+'s':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m'}
+function renderTrades(){const T2=S.trades||[];const t=S.totals;
+  $('tlSum').innerHTML=t.trades?`${t.trades} trades · win ${(100*t.wins/t.trades).toFixed(1)}% · realized <b class="${cls(t.realized)}">${rs(t.realized)}</b> · avg/trade ${rs(t.realized/t.trades)}`:'no closed trades yet';
+  $('tl2').querySelector('tbody').innerHTML=T2.length?T2.map(r=>`<tr><td class="mu">${r.id}</td><td><b>${r.sym.replace('.NS','')}</b></td><td class="${r.side==='LONG'?'pos':'neg'}">${r.side}</td><td>${r.qty.toLocaleString(LOC)}</td><td>${tm(r.entry_clock)}</td><td>${f2(r.entry_px)}</td><td>${tm(r.exit_clock)}</td><td>${f2(r.exit_px)}</td><td>${dur(r.hold_s)}</td><td class="${cls(r.gross)}">${rs(r.gross)}</td><td>${rs(-r.fees)}</td><td class="${cls(r.net)}"><b>${rs(r.net)}</b></td><td class="${cls(r.ret_bps)}">${f2(r.ret_bps,1)} bps</td><td class="mu">${r.exit_reason}</td></tr>`).join(''):'<tr><td colspan="14" class="mu">Trades appear here as soon as a buy is matched by a sell (or the reverse).</td></tr>';
+  const op=S.books.filter(b=>b.inv);
+  $('opSum').textContent=op.length?op.length+' open · unrealized '+rs(t.unrealized):'flat';
+  $('opT').querySelector('tbody').innerHTML=(op.length?op:[]).map(b=>`<tr><td><b>${b.sym.replace('.NS','')}</b></td><td class="${b.inv>0?'pos':'neg'}">${b.inv>0?'LONG':'SHORT'}</td><td>${Math.abs(b.inv).toLocaleString(LOC)}</td><td>${f2(b.avg_px)}</td><td>${f2(b.last)}</td><td class="${cls(b.unrealized)}"><b>${rs(b.unrealized)}</b></td><td class="${cls(b.realized)}">${rs(b.realized)}</td><td>${b.trades}</td><td>${b.trades?(100*b.wins/b.trades).toFixed(0)+'%':'—'}</td><td>${rs(Math.abs(b.inv)*b.last)}</td></tr>`).join('')||'<tr><td colspan="10" class="mu">No open positions</td></tr>';}
 function renderDepth(b){ if(!b){return} $('dlSym').textContent=b.sym.replace('.NS','');
   const d=b.depth; $('obi').innerHTML=b.book_obi==null?'':'OBI <b class="'+cls(b.book_obi)+'">'+f2(b.book_obi,2)+'</b>';
-  if(!d||!d.bids||!d.bids.length){$('dl').querySelector('tbody').innerHTML='<tr><td class="mu">No order book yet. The depth ladder needs the Dhan feed (connect it in Bot controls). The Yahoo fallback has last price only.</td></tr>';$('dlNote').textContent='';return}
+  if(!d||!d.bids||!d.bids.length){$('dl').querySelector('tbody').innerHTML='<tr><td class="mu">'+(S.market&&S.market.code==='US'?'No live book yet. Connect a real-time bid/ask source in Bot controls (Alpha Vantage real-time plan). Finnhub and Yahoo give trades/prices only.':'No order book yet. Connect Dhan in Bot controls for the 20-level book. The Yahoo fallback has last price only.')+'</td></tr>';$('dlNote').textContent='';return}
   const mx=Math.max(...d.bids.map(x=>x[1]),...d.asks.map(x=>x[1]));
   let h='<tr><th>Orders</th><th>Bid qty</th><th>Bid</th><th>Ask</th><th>Ask qty</th><th>Orders</th></tr>';
   for(let i=0;i<Math.max(d.bids.length,d.asks.length);i++){const bi=d.bids[i]||[],ai=d.asks[i]||[];
@@ -271,7 +299,7 @@ function renderDepth(b){ if(!b){return} $('dlSym').textContent=b.sym.replace('.N
   $('dl').querySelector('tbody').innerHTML=h;
   $('dlNote').innerHTML='My quotes: <span class="pos">'+(b.bid!=null?f2(b.bid):'none')+'</span> / <span class="neg">'+(b.ask!=null?f2(b.ask):'none')+'</span> · highlighted when sitting on a visible level';}
 
-function prep(c){const d=devicePixelRatio||1,w=c.clientWidth,h=+c.getAttribute('height');if(c.width!==w*d){c.width=w*d;c.height=h*d}const x=c.getContext('2d');x.setTransform(d,0,0,d,0,0);x.clearRect(0,0,w,h);return[x,w,h]}
+function prep(c){const d=devicePixelRatio||1,h=+(c.dataset.h||(c.dataset.h=c.getAttribute('height')));c.style.height=h+'px';const w=c.clientWidth||300;if(c.width!==w*d){c.width=w*d;c.height=h*d}const x=c.getContext('2d');x.setTransform(d,0,0,d,0,0);x.clearRect(0,0,w,h);return[x,w,h]}
 function axes(x,w,h,lo,hi,ff){x.font='10px ui-monospace,monospace';x.strokeStyle='#1e2839';x.fillStyle='#7d8aa5';for(let i=0;i<=4;i++){const y=8+(h-26)*i/4;x.beginPath();x.moveTo(56,y);x.lineTo(w-4,y);x.stroke();x.fillText(ff(hi-(hi-lo)*i/4),2,y+3)}
   for(const [t,l] of [[T.open,hm(T.open)],[11*3600,'11:00'],[13*3600,'13:00'],[T.unwind,hm(T.unwind)]]){x.fillText(l,56+(w-60)*(t-T.pre)/(T.close-T.pre)-13,h-4)}}
 const X=(w,t)=>56+(w-60)*(t-T.pre)/(T.close-T.pre);
@@ -314,7 +342,7 @@ function renderCtl(){const c=S.controls;if(picks===null){picks=[...c.symbols];$(
   $('dirty').textContent=dirty?'Unsaved changes':'';
   $('ctlStatus').innerHTML=(c.running?'<span class="pos">● RUNNING</span>':'<span class="amb">● STOPPED</span>')+` · feed <b>${S.feed}</b> (${S.feed_status})`;
   $('bRun').textContent=c.running?'❚❚ Stop':'▶ Start';$('bRun').className='btn '+(c.running?'stop':'go');
-  if($('fhKv'))$('fhKv').innerHTML=[['Finnhub',c.finnhub_connected?'<span class="pos">key set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Feed',S.feed],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('');
+  if($('fhKv'))$('fhKv').innerHTML=[['Live book (Alpha Vantage)',c.av_connected?'<span class="pos">key set</span>':'<span class="amb">not connected</span>'],['Finnhub',c.finnhub_connected?'<span class="pos">key set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Feed',S.feed],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('');
   $('feedKv').innerHTML=[['Dhan',c.dhan_connected?'<span class="pos">credentials set</span>':'<span class="amb">not connected (Yahoo fallback)</span>'],['Client',c.dhan_client_id||'—'],['Token set',c.dhan_token_set_at?c.dhan_token_set_at.slice(0,16).replace('T',' '):'—'],['Feed status',S.feed_status]].map(a=>`<div>${a[0]}</div><div>${a[1]}</div>`).join('')}
 $('chips').addEventListener('click',e=>{const b=e.target.closest('[data-rm]');if(b){picks=picks.filter(x=>x!==b.dataset.rm);dirty=true;renderCtl()}});
 let qT;$('q').addEventListener('input',e=>{clearTimeout(qT);const v=e.target.value.trim();if(!v){$('res').style.display='none';return}
@@ -323,10 +351,17 @@ let qT;$('q').addEventListener('input',e=>{clearTimeout(qT);const v=e.target.val
 $('res').addEventListener('click',e=>{const d=e.target.closest('[data-add]');if(d){const s=d.dataset.add;if(!picks.includes(s)&&picks.length<50)picks.push(s);dirty=true;$('q').value='';$('res').style.display='none';renderCtl()}});
 $('auto').addEventListener('change',()=>{dirty=true;renderCtl()});
 $('bSave').onclick=async()=>{if(await ctl({action:'set_symbols',symbols:picks,auto_screen:$('auto').checked})){dirty=false;renderCtl()}};
-$('bStart').onclick=()=>ctl({action:'start'});$('bStop').onclick=()=>ctl({action:'stop'});
-$('bRun').onclick=()=>ctl({action:S.controls.running?'stop':'start'});
+$('bStart').onclick=()=>openStart();$('bStop').onclick=()=>ctl({action:'stop'});
+$('bRun').onclick=()=>S.controls.running?ctl({action:'stop'}):openStart();
 const kill=()=>{if(confirmKill())ctl({action:'kill'})};function confirmKill(){return window.confirm('KILL SWITCH: cancel all quotes and flatten every position now?')}
 $('bKill').onclick=kill;$('bKill2').onclick=kill;
+const SKEYS=[['clip_notional','Quote size per clip'],['max_clips','Max inventory (clips)'],['vol_spread_mult','Spread ≥ × 1-min σ'],['edge_margin','Spread ≥ × charge break-even'],['skew_spreads_at_max','Inventory skew at max (spreads)'],['widen_at','Radar: widen at ≥'],['pull_at','Radar: cancel side at ≥'],['widen_mult','Widen multiplier'],['refill_spreads','Refill distance (spreads)'],['max_symbol_loss','Stock loss limit'],['max_daily_loss','Desk daily loss limit'],['max_gross_notional','Desk gross limit'],['fee_bps_per_side','Charges bps / side'],['max_gap_pct','Gap filter %']];
+function openStart(){ $('pfStart').innerHTML=SKEYS.map(([k,l])=>`<div><label>${l}</label><input class="in m" data-st="${k}" value="${S.config[k]}"><div class="note" style="margin-top:3px">${PHELP[k]||''}</div></div>`).join(''); $('startModal').style.display='flex'; }
+$('bCancelStart').onclick=()=>$('startModal').style.display='none';
+$('bGo').onclick=async()=>{const v={};document.querySelectorAll('[data-st]').forEach(i=>{if(i.value!==''&&String(S.config[i.dataset.st])!==i.value)v[i.dataset.st]=i.value});
+  if(Object.keys(v).length){ if(!await ctl({action:'params',values:v})) return; }
+  if(await ctl({action:'start'})) $('startModal').style.display='none'; };
+$('bAv').onclick=async()=>{if(await ctl({action:'alphavantage',token:$('avTok').value})){$('avTok').value=''}};
 $('bFh').onclick=async()=>{if(await ctl({action:'finnhub',token:$('fTok').value})){$('fTok').value=''}};
 $('bDhan').onclick=async()=>{if(await ctl({action:'dhan',client_id:$('dCid').value,token:$('dTok').value})){$('dTok').value=''}};
 $('bPin').onclick=()=>{memPin=pin(true)};

@@ -249,3 +249,63 @@ class FinnhubFeed:
                 log.warning("finnhub feed error: %s — reconnecting in %.0fs", e, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2)
+
+
+AV_URL = "https://www.alphavantage.co/query"
+
+
+async def av_bidask(client: httpx.AsyncClient, key: str, syms: List[str]) -> Tuple[Dict[str, tuple], str]:
+    """Alpha Vantage REALTIME_BULK_BID_ASK_PRICES (needs a plan with 'Realtime US Market Data').
+    Returns ({sym: (bid, bid_sz, ask, ask_sz, ts)}, error_message)."""
+    try:
+        r = await client.get(AV_URL, params={"function": "REALTIME_BULK_BID_ASK_PRICES", "symbol": ",".join(syms[:100]),
+                                             "entitlement": "realtime", "datatype": "json", "apikey": key}, timeout=10)
+        j = r.json()
+    except Exception as e:
+        return {}, f"{type(e).__name__}"
+    msg = j.get("message") or j.get("Information") or j.get("Note") or j.get("Error Message") or ""
+    if "ARTIFICIAL" in msg or "premium" in msg.lower() and "sample" in msg.lower():
+        return {}, "key has no real-time US bid/ask entitlement"
+    out = {}
+    for d in j.get("data", []) or []:
+        try:
+            b, a = float(d["bid_price"]), float(d["ask_price"])
+            if b > 0 and a > 0 and a >= b:
+                out[d["symbol"]] = (b, int(float(d.get("bid_size") or 1)), a, int(float(d.get("ask_size") or 1)), time.time())
+        except Exception:
+            continue
+    return out, ("" if out else (msg[:120] or "no data"))
+
+
+class AlphaVantageBookFeed:
+    """Live top-of-book (best bid/ask + sizes) for every ticker, polled in bulk (100 symbols per call)."""
+    name = "alphavantage-l1"
+    latency_note = "Alpha Vantage real-time bid/ask (bulk, ~1–2 s)"
+
+    def __init__(self, key: str, symbols: List[str], index_proxy: str = "SPY", poll_s: float = 1.5):
+        self.key, self.symbols, self.index_proxy, self.poll_s = key, symbols, index_proxy, poll_s
+        self.status, self.stop, self.last_mkt_time = "init", False, 0.0
+        self.last: Dict[str, tuple] = {}
+
+    async def stream(self) -> AsyncIterator[tuple]:
+        syms = self.symbols + [self.index_proxy]
+        chunks = [syms[i:i + 100] for i in range(0, len(syms), 100)]
+        async with httpx.AsyncClient(headers=UA) as c:
+            while not self.stop:
+                t0 = time.time()
+                res = await asyncio.gather(*(av_bidask(c, self.key, ch) for ch in chunks))
+                got = {}
+                errs = [e for _, e in res if e]
+                for d, _ in res:
+                    got.update(d)
+                self.status = "connected" if got else ("error: " + (errs[0] if errs else "no data"))
+                for sym, (b, bs, a, as_, ts) in got.items():
+                    if self.last.get(sym) == (b, bs, a, as_):
+                        continue
+                    self.last[sym] = (b, bs, a, as_)
+                    self.last_mkt_time = ts
+                    if sym == self.index_proxy:
+                        yield ("index", sym, (b * as_ + a * bs) / (bs + as_), ts)
+                    else:
+                        yield ("book", sym, ([(b, bs, 1)], [(a, as_, 1)]), ts)
+                await asyncio.sleep(max(0.3, self.poll_s - (time.time() - t0)))

@@ -122,6 +122,10 @@ class Book:
     depth_b: list = field(default_factory=list)
     depth_a: list = field(default_factory=list)
     paused: bool = False
+    lots: list = field(default_factory=list)      # open FIFO lots: [signed_qty, px, clock, fee_per_share]
+    realized: float = 0.0
+    trades_n: int = 0
+    wins: int = 0
     overrides: dict = field(default_factory=dict)
     quote_msgs: int = 0
     secs: int = 0
@@ -136,6 +140,13 @@ class Book:
     signs: Deque[int] = field(default_factory=lambda: deque(maxlen=200))
     hist: Deque[list] = field(default_factory=lambda: deque(maxlen=1500))
     last_decision_us: float = 0.0
+
+    def avg_px(self) -> float:
+        q = sum(l[0] for l in self.lots)
+        return sum(l[0] * l[1] for l in self.lots) / q if q else 0.0
+
+    def unrealized(self) -> float:
+        return sum(l[0] * (self.last - l[1]) - abs(l[0]) * l[3] for l in self.lots) if self.last else 0.0
 
     def mtm(self) -> float:
         return self.cash + self.inv * self.last - self.fees
@@ -157,6 +168,9 @@ class Book:
             "decision_us": round(self.last_decision_us, 1),
             "prev_close": self.prev_close, "gap_pct": round(self.gap_pct, 2),
             "best_bid": self.best_bid, "best_ask": self.best_ask, "paused": self.paused,
+            "realized": round(self.realized, 2), "unrealized": round(self.unrealized(), 2),
+            "avg_px": round(self.avg_px(), 4) if self.inv else None, "trades": self.trades_n, "wins": self.wins,
+            "bid_sz": self.depth_b[0][1] if self.depth_b else None, "ask_sz": self.depth_a[0][1] if self.depth_a else None,
             "overrides": self.overrides, "quote_msgs": self.quote_msgs, "loss_hit": self.loss_hit,
             "otr": round(self.quote_msgs / self.fills, 1) if self.fills else None,
             "uptime": round(self.secs_two / self.secs, 3) if self.secs else None,
@@ -220,6 +234,9 @@ class Engine:
         self.on_kill: Callable[[str], None] = lambda why: None
         self._cfg_cache: Dict[str, tuple] = {}
         self.desk_hist: Deque[list] = deque(maxlen=2000)
+        self.trades: Deque[dict] = deque(maxlen=600)
+        self.on_trade: Callable[[dict], None] = lambda t: None
+        self._trade_id = 0
         self.notional = 0.0
 
     # ------------------------------------------------------------ setup
@@ -354,11 +371,13 @@ class Engine:
             b.gap_pct = 0.0
             b.markouts = {5: [], 30: [], 60: []}
             b.pending = []
+            b.lots, b.realized, b.trades_n, b.wins = [], 0.0, 0, 0
         self.fill_log.clear()
         self.events.clear()
         self._unwind_logged = False
         self.latency.clear()
         self.desk_hist.clear()
+        self.trades.clear()
         self.notional = 0.0
 
     def event(self, lvl: str, msg: str):
@@ -461,6 +480,7 @@ class Engine:
         b.fees += fee
         edge = (mid - px if side > 0 else px - mid) * qty
         b.edge += edge
+        realized = self._match_lots(b, side, qty, px, fee / qty if qty else 0.0, clock, reason)
         b.fills += 1
         self.notional += px * qty
         if b.inv == 0:
@@ -474,13 +494,45 @@ class Engine:
         b.max_abs_inv = max(b.max_abs_inv, abs(b.inv))
         f = Fill(ts=t, clock=clock, sym=b.sym, side=side, qty=qty, px=round(px, 4), mid=round(mid, 4),
                  edge=round(edge, 2), fee=round(fee, 2), reason=reason, inv_after=b.inv)
-        self.fill_log.appendleft(f.to_dict())
+        fd = f.to_dict()
+        fd["realized"] = round(realized, 2) if realized is not None else None
+        self.fill_log.appendleft(fd)
         self.on_fill(f)
         # a filled quote is consumed; it will be re-posted on requote
         if side > 0:
             b.bid = None
         else:
             b.ask = None
+
+    def _match_lots(self, b: Book, side: int, qty: int, px: float, fee_ps: float, clock: int, reason: str):
+        """FIFO round-trip matching → closed trades with entry/exit/net P&L. Returns realized net P&L of this fill."""
+        remaining, realized_total, closed_any = qty, 0.0, False
+        while remaining and b.lots and (b.lots[0][0] > 0) != (side > 0):
+            lot = b.lots[0]
+            q = min(remaining, abs(lot[0]))
+            direction = 1 if lot[0] > 0 else -1
+            gross = direction * (px - lot[1]) * q
+            fees = (lot[3] + fee_ps) * q
+            net = gross - fees
+            self._trade_id += 1
+            tr = {"id": self._trade_id, "sym": b.sym, "side": "LONG" if direction > 0 else "SHORT", "qty": q,
+                  "entry_px": round(lot[1], 4), "entry_clock": lot[2], "exit_px": round(px, 4), "exit_clock": clock,
+                  "hold_s": clock - lot[2], "gross": round(gross, 2), "fees": round(fees, 2), "net": round(net, 2),
+                  "ret_bps": round(direction * (px / lot[1] - 1) * 1e4, 2) if lot[1] else 0.0, "exit_reason": reason}
+            self.trades.appendleft(tr)
+            self.on_trade(tr)
+            b.realized += net
+            b.trades_n += 1
+            b.wins += net > 0
+            realized_total += net
+            closed_any = True
+            lot[0] -= direction * q
+            remaining -= q
+            if lot[0] == 0:
+                b.lots.pop(0)
+        if remaining:
+            b.lots.append([side * remaining, px, clock, fee_ps])
+        return realized_total if closed_any else None
 
     def _flatten(self, b: Book, clock: int, t: float, why: str = "hard flatten"):
         side = -1 if b.inv > 0 else 1
@@ -639,6 +691,9 @@ class Engine:
             "otr": round(sum(b.quote_msgs for b in bs) / sum(b.fills for b in bs), 1) if sum(b.fills for b in bs) else None,
             "uptime": round(sum(b.secs_two for b in bs) / max(1, sum(b.secs for b in bs)), 3),
             "killed": self.killed,
+            "realized": round(sum(b.realized for b in bs), 2),
+            "unrealized": round(sum(b.unrealized() for b in bs), 2),
+            "trades": sum(b.trades_n for b in bs), "wins": sum(b.wins for b in bs),
             "loss_util": round(max(0.0, -net) / self.cfg.max_daily_loss, 4) if self.cfg.max_daily_loss else 0.0,
             "win_stocks": sum(1 for b in bs if b.mtm() > 0), "loss_stocks": sum(1 for b in bs if b.mtm() < 0),
         }
