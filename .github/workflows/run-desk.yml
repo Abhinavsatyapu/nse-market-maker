@@ -1,0 +1,98 @@
+name: run-desk
+# Free hosting: runs the NSE + US desks during market hours on GitHub Actions.
+# Cron fires every 20 min on weekdays; the runner exits at once unless a session is near and no other run is active.
+# Long sessions chain: a run hands its encrypted state to the next run before GitHub's 6-hour limit.
+on:
+  schedule:
+    - cron: "7,27,47 * * * 1-5"
+  workflow_dispatch:
+    inputs:
+      prev_run:
+        description: "Run id handing over state (set automatically when chaining)"
+        required: false
+        default: ""
+      force:
+        description: "Run even if no session is near (testing)"
+        required: false
+        default: "0"
+permissions:
+  contents: write
+  actions: write
+jobs:
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREV_RUN: ${{ inputs.prev_run }}
+      FORCE_RUN: ${{ inputs.force }}
+      WORKFLOW_FILE: run-desk.yml
+      CONTROL_PIN: ${{ secrets.CONTROL_PIN }}
+      FINNHUB_TOKEN: ${{ secrets.FINNHUB_TOKEN }}
+      DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+      DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Quick gate (session near?)
+        id: gate
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from actions_runner import window_state, LEAD_S
+          a, n = window_state(datetime.now(ZoneInfo("UTC")))
+          go = a or (n is not None and n <= LEAD_S) or os.getenv("FORCE_RUN") == "1" or bool(os.getenv("PREV_RUN"))
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"go={'true' if go else 'false'}\n")
+          print("go", go)
+          PY
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        if: steps.gate.outputs.go == 'true'
+        run: |
+          pip install -q -r requirements.txt
+          curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+          git config user.name "desk-bot"
+          git config user.email "desk-bot@users.noreply.github.com"
+      - name: Restore encrypted state
+        if: steps.gate.outputs.go == 'true'
+        run: |
+          mkdir -p state
+          if [ -n "$PREV_RUN" ]; then
+            for i in $(seq 1 40); do
+              s=$(gh run view "$PREV_RUN" --json status -q .status 2>/dev/null || echo unknown)
+              [ "$s" = "completed" ] && break; sleep 6
+            done
+          fi
+          url=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=mm-state&per_page=1" -q '.artifacts[0].archive_download_url' 2>/dev/null || true)
+          if [ -n "$url" ] && [ "$url" != "null" ]; then
+            gh api "$url" > /tmp/st.zip && unzip -o -q /tmp/st.zip -d /tmp/st && \
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -in /tmp/st/state.tar.enc | tar -xz -C state && \
+            echo "state restored" || echo "no usable state"
+          else
+            echo "no previous state"
+          fi
+      - name: Run desk
+        id: run
+        if: steps.gate.outputs.go == 'true'
+        run: python scripts/actions_runner.py
+      - name: Encrypt state
+        if: steps.run.outputs.ran == 'true'
+        run: tar -czf - -C state state.json mm.db 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -out state.tar.enc
+      - uses: actions/upload-artifact@v4
+        if: steps.run.outputs.ran == 'true'
+        with:
+          name: mm-state
+          path: state.tar.enc
+          retention-days: 14
+          overwrite: true
+      - name: Chain next run
+        if: steps.run.outputs.chain == 'true'
+        run: gh workflow run run-desk.yml -f prev_run=${{ github.run_id }}

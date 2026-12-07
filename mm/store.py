@@ -59,6 +59,12 @@ class Store:
         threading.Thread(target=self._writer, daemon=True).start()
         log.info("store: %s", self.kind)
 
+    def flush(self, timeout: float = 8.0):
+        t0 = time.time()
+        while not self.q.empty() and time.time() - t0 < timeout:
+            time.sleep(0.1)
+        time.sleep(1.2)   # let the writer finish its last batch
+
     def put(self, table: Table, row: dict):
         self.q.put((table, row))
 

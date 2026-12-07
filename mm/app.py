@@ -94,6 +94,7 @@ class Desk:
         self.started = time.time()
         self.holiday = False
         self.reload = asyncio.Event()
+        self.pending_state = None
 
     # ------------------------------------------------------------------ plumbing
     @property
@@ -153,6 +154,47 @@ class Desk:
             name = sym.replace(".NS", "")
             b.paused = name in paused or b.loss_hit
             self.engine.set_overrides(sym, ov.get(name, {}))
+
+    # ------------------------------------------------------------------ handoff state (GitHub Actions chaining)
+    BOOK_FIELDS = ["inv", "cash", "fees", "edge", "fills", "round_trips", "pulls", "widens", "max_abs_inv",
+                   "prev_close", "preopen_px", "gap_pct", "last", "sigma_day", "clip", "loss_hit", "quote_msgs",
+                   "secs", "secs_two", "last_buy", "last_sell"]
+
+    def dump_state(self) -> dict:
+        e = self.engine
+        return {"day": self.day, "universe": self.universe, "notional": e.notional, "killed": e.killed,
+                "desk_hist": list(e.desk_hist), "fill_log": list(e.fill_log), "events": list(e.events),
+                "unwind_logged": e._unwind_logged,
+                "books": {sym: {**{k: getattr(b, k) for k in self.BOOK_FIELDS}, "hist": list(b.hist),
+                                "markouts": b.markouts} for sym, b in e.books.items()}}
+
+    def load_state(self, st: dict) -> bool:
+        """Restore an intraday engine snapshot (same trading day only)."""
+        if not st or st.get("day") != self.today():
+            return False
+        self.universe = st["universe"]
+        self.engine = self._new_engine()
+        e = self.engine
+        for sym, bs in st["books"].items():
+            e.add(sym, bs.get("last") or 0.0, bs.get("sigma_day") or 0.0)
+            b = e.books[sym]
+            for k in self.BOOK_FIELDS:
+                if k in bs:
+                    v = bs[k]
+                    setattr(b, k, tuple(v) if k in ("last_buy", "last_sell") else v)
+            b.hist.extend(bs.get("hist", []))
+            b.markouts = {int(k): v for k, v in bs.get("markouts", {}).items()}
+        e.notional = st.get("notional", 0.0)
+        e.killed = st.get("killed", False)
+        e.desk_hist.extend(st.get("desk_hist", []))
+        e.fill_log.extend(st.get("fill_log", []))
+        e.events.extend(st.get("events", []))
+        e._unwind_logged = st.get("unwind_logged", False)
+        self.apply_flags()
+        if e.killed:
+            e.enabled = False
+        e.event("INFO", "Resumed from hand-off snapshot (inventory and P&L carried over)")
+        return True
 
     # ------------------------------------------------------------------ universe
     async def build_universe(self):
@@ -259,7 +301,9 @@ class Desk:
             self.phase = "SCREENING"
             self.holiday = False
             self.reload.clear()
-            await self.build_universe()
+            if not (self.pending_state and self.load_state(self.pending_state)):
+                await self.build_universe()
+            self.pending_state = None
             self.feed = await self.make_feed()
             self.feed_name = self.feed.name
             self.feed_note = self.feed.latency_note
@@ -475,11 +519,28 @@ async def keep_awake():
 async def lifespan(app: FastAPI):
     store = Store()
     tasks = [asyncio.create_task(keep_awake())]
+    saved = {}
+    sf = os.getenv("STATE_FILE")
+    if sf and os.path.exists(sf):
+        try:
+            saved = json.load(open(sf))
+            log.info("loaded hand-off state for %s", list(saved))
+        except Exception as e:
+            log.warning("state file unreadable: %s", e)
     for code in ENABLED:
         d = Desk(MARKETS[code], store)
+        d.pending_state = saved.get(code)
         DESKS[code] = d
         tasks.append(asyncio.create_task(d.run_sim() if FEED_MODE == "sim" else d.run_live()))
     yield
+    store.flush()
+    if sf:
+        try:
+            snap = {k: d.dump_state() for k, d in DESKS.items() if d.engine.books}
+            json.dump(snap, open(sf, "w"))
+            log.info("saved hand-off state for %s", list(snap))
+        except Exception as e:
+            log.warning("state save failed: %s", e)
     for t in tasks:
         t.cancel()
 

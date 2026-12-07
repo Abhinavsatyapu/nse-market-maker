@@ -58,6 +58,13 @@ FEED=yahoo uvicorn mm.app:app --port 8000               # live NSE prices (marke
 pytest -q
 ```
 
+## Free hosting: GitHub Actions (current)
+`.github/workflows/run-desk.yml` runs both desks on GitHub's runners during market hours
+(starts ~40 min before 09:00 IST and 09:00 ET, Mon–Fri). Each run publishes its live URL to
+GitHub Pages (`docs/index.html` → stable link), hands encrypted state to the next run before the
+6-hour job limit, and goes offline between sessions. Repo secrets: `CONTROL_PIN`, `STATE_KEY`
+(random string), optional `FINNHUB_TOKEN`, `DHAN_CLIENT_ID`, `DHAN_ACCESS_TOKEN`.
+
 ## Deploy free, always-on (Northflank Sandbox)
 1. northflank.com → sign up with GitHub (free Sandbox plan) → **Create project** (region closest to India).
 2. **Create service → Combined service** → repo `Abhinavsatyapu/nse-market-maker`, branch `main`,

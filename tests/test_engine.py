@@ -116,3 +116,25 @@ def test_yahoo_spark_parsing_both_shapes():
             return await yahoo_spark(c, ["X"])
     a, b = asyncio.run(run(v8)), asyncio.run(run(v7))
     assert a["AAPL"] == (201.5, 2.0) and a["TSLA"][0] == 400.0 and b["NVDA"][0] == 180.25
+
+
+def test_handoff_state_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/t.db")
+    from mm.app import Desk
+    from mm.markets import US
+    from mm.store import Store
+    st = Store()
+    d = Desk(US, st)
+    d.universe = [{"sym": "TSLA", "name": "TSLA", "selected": True}]
+    d.engine.add("TSLA", 400.0, 16.0)
+    b = d.engine.books["TSLA"]
+    b.inv, b.cash, b.fills, b.edge = 25, -10_000.0, 7, 12.5
+    snap = d.dump_state()
+    import json
+    snap = json.loads(json.dumps(snap))
+    d2 = Desk(US, st)
+    assert d2.load_state(snap)
+    b2 = d2.engine.books["TSLA"]
+    assert (b2.inv, b2.cash, b2.fills, b2.edge) == (25, -10_000.0, 7, 12.5)
+    snap["day"] = "US-1999-01-01"
+    assert not Desk(US, st).load_state(snap)
